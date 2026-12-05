@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+memory/
+_test_memory/
+.DS_Store
+.env
+*.log
