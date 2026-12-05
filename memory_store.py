@@ -30,7 +30,7 @@ from config import (
     TOP_K, RAW_TOP_K, TOKEN_BUDGET, VEC_DIM, SUMMARY_MODEL, EXTRACT_MODEL,
     API_BASE, API_KEY, RAW_MAX, SUMMARY_CHAR_CAP, MEM_DEDUP_THRESHOLD,
     RECALL_FAST_HINTS, COS_MIN, DREAM_INTERVAL, DREAM_MERGE, DREAM_PRUNE,
-    INDEX_AUTO, INDEX_FILE,
+    INDEX_AUTO, INDEX_FILE, STOP_CHARS,
 )
 
 # tau 层级：0=CoreAnchor 永不衰减 / 1=ActiveContext 中速 / 2=EphemeralState 快速
@@ -93,14 +93,14 @@ class MemoryStore:
     # ---------- 倒排索引：关键词 → 条目，加速检索候选过滤 ----------
     @staticmethod
     def _index_terms(content):
-        """从内容提取索引词：中文按单字，英文/数字按词。
+        """从内容提取索引词：中文按单字（排除停用字），英文/数字按词。
         单字索引让"海边日出"的查询能匹配到含"海""边""日""出"的任意内容，
-        支持子串式自然语言检索，而非精确整句匹配。"""
+        支持子串式自然语言检索，而非精确整句匹配。停用字排除避免假命中。"""
         terms = set()
         for w in re.findall(r"[a-zA-Z0-9_]+", content.lower()):
             terms.add(w)
         for ch in content:
-            if '\u4e00' <= ch <= '\u9fff':
+            if '\u4e00' <= ch <= '\u9fff' and ch not in STOP_CHARS:
                 terms.add(ch)
         return terms
 
@@ -168,8 +168,12 @@ class MemoryStore:
 
     @classmethod
     def embed(cls, text):
+        """本地向量：字符 bigram 哈希，零依赖、跨进程确定。
+        过滤停用字后再建 bigram，让余弦相似度聚焦主题字，避免通用字假匹配。"""
         vec = [0.0] * VEC_DIM
         t = re.sub(r"\s+", "", text.lower())
+        # 过滤停用字，聚焦主题内容
+        t = "".join(ch for ch in t if ch not in STOP_CHARS)
         for i in range(len(t) - 1):
             idx = cls._hash(t[i:i + 2]) & (VEC_DIM - 1)
             vec[idx] += 1.0
@@ -182,7 +186,16 @@ class MemoryStore:
 
     @staticmethod
     def _terms(query):
-        return set(re.findall(r"[\w\u4e00-\u9fff]+", query.lower()))
+        """从查询提取检索词：中文按单字（排除停用字），英文/数字按词。
+        与倒排索引一致，支持子串式自然语言检索。
+        停用字过滤让匹配聚焦主题字，避免通用字造成假命中。"""
+        terms = set()
+        for w in re.findall(r"[a-zA-Z0-9_]+", query.lower()):
+            terms.add(w)
+        for ch in query:
+            if '\u4e00' <= ch <= '\u9fff' and ch not in STOP_CHARS:
+                terms.add(ch)
+        return terms
 
     # ---------- NMAFC 核心：衰减 / 强化 / 巩固 ----------
     def _current_turn(self, session_id):
@@ -294,10 +307,30 @@ class MemoryStore:
 
         report["summaries_after"] = len(sums)
         self._save("t_comp")
-        # 梦境后重建倒排索引（区间合并导致条目变化）
-        self._rebuild_index(session_id)
-        self._idx_save()
+        # 梦境后只更新摘要索引（合并导致摘要条目变化），不重建全会话索引
+        self._update_sum_index(session_id, sums)
+        # 索引不立即落盘，留给下次检索时统一保存
         return report
+
+    def _update_sum_index(self, sid, sums):
+        """更新摘要桶的倒排索引（合并/清理后调用），只操作摘要条目，不重建全部。"""
+        if not INDEX_AUTO:
+            return
+        # 清理该会话所有旧摘要索引
+        to_delete = []
+        for t, sids in self.index.items():
+            if sid in sids and any(k.startswith("sum:") for k in sids[sid]):
+                to_delete.append(t)
+        for t in to_delete:
+            sids_list = self.index[t][sid]
+            sids_list[:] = [k for k in sids_list if not k.startswith("sum:")]
+            if not sids_list:
+                del self.index[t][sid]
+                if not self.index[t]:
+                    del self.index[t]
+        # 重建摘要索引
+        for i, s in enumerate(sums):
+            self._idx_add(sid, f"sum:{i}", s["c"])
 
     def _rebuild_index(self, sid):
         """重建指定会话的完整倒排索引（压缩合并/轮转后调用）。"""
@@ -364,7 +397,7 @@ class MemoryStore:
                         item.get("k", 0), item.get("lr", 0), cur_turn)
         imp = item.get("imp", 5)
         k = item.get("k", 0)
-        return kw * 2.0 * w + cos * 1.5 + imp * 0.1 + k * 0.05
+        return kw * 0.5 * w + cos * 1.5 + imp * 0.1 + k * 0.05
 
     # ---------- L3 角色设定 ----------
     def set_persona(self, session_id, content):
@@ -439,21 +472,20 @@ class MemoryStore:
         """活跃度驱动：命中原文 use 达阈值 -> 压缩进压缩库，原文保留垫底。
         压缩条目初始权重 w=1.0、k=0、tau=Active。
         压缩条目带 src_ids 精确记录被压缩原文编号，可一键回溯定位。
-        压缩过程参考 DSH compaction：start→summary→end 锁式记录。"""
+        压缩过程参考 DSH compaction：start→summary→end 锁式记录。
+        压缩范围=命中消息本身，摘要聚焦单条原文，避免多主题大杂烩碾压检索。"""
         cur = self._current_turn(session_id)
         comp_seq = 0  # 压缩序号，用于编号回溯
         for h in raw_hits:
             if h["use"] < COMPRESS_USE:
                 continue
-            start, end = self._find_gap(session_id, h["id"])
-            if start is None or start > end:
-                continue
-            if end - start + 1 > COMP_WIN:
-                end = start + COMP_WIN - 1
+            # 只压缩命中消息本身，不做大窗口拼接
+            hit_id = h["id"]
             msgs = [m for m in self.t_raw.get(session_id, [])
-                    if start <= m["id"] <= end]
+                    if m["id"] == hit_id]
             if not msgs:
                 continue
+            start = end = hit_id
             texts = [f"{m['r']}: {m['c']}" for m in msgs]
             # 锁式压缩：记录 start
             comp_seq += 1
@@ -564,6 +596,9 @@ class MemoryStore:
             self._idx_add(sid, f"mem:{i}", m["c"])
 
     # ---------- 文字检索：压缩库优先，原文库兜底 ----------
+    # 压缩库条目最小关键词命中数：摘要含多主题内容，需足够关键词才视为相关
+    MIN_KW_COMP = 2
+
     def _search_comp(self, session_id, terms, vec_q, top_k):
         cur = self._current_turn(session_id)
         comp = self.t_comp.get(session_id, {})
@@ -578,7 +613,14 @@ class MemoryStore:
         # 候选为空但有条目时，仍全量扫描（纯向量兜底）
         scored = []
         for i, s in sums_cand.items():
-            sc = self._score(s["c"], terms, vec_q, s, cur)
+            kw = sum(1 for t in terms if t in s["c"].lower())
+            # 摘要最小关键词门槛：不足则过滤，防止多主题大摘要碾压原文
+            if kw < self.MIN_KW_COMP:
+                sc = self._score(s["c"], terms, vec_q, s, cur)
+                if sc <= 0:
+                    continue
+            else:
+                sc = self._score(s["c"], terms, vec_q, s, cur)
             if sc > 0:
                 scored.append((sc, s, "summary"))
         for i, m in mems_cand.items():
@@ -613,7 +655,7 @@ class MemoryStore:
             # 原文用 Active 衰减，保持兜底可检索性；未命中的用出生轮次，命中的用最后命中轮次
             lr = m.get("lr", (m["id"] - 1) // 2)
             w = self._decay(TAU_ACTIVE, m.get("use", 0), lr, cur)
-            sc = (kw * 2.0 + cos * 1.5) * w
+            sc = (kw * 0.5 + cos * 1.5) * w
             if sc > 0:
                 scored.append((sc, m))
         scored.sort(key=lambda x: x[0], reverse=True)
@@ -670,7 +712,7 @@ class MemoryStore:
             cos = self.cos(vec_q, self.embed(content))
             if kw == 0 and cos < COS_MIN:
                 continue
-            sc = kw * 2.0 + cos * 1.5 + f.get("use", 1) * 0.5 + 3 * (kw > 0 or cos >= COS_MIN * 3)
+            sc = kw * 0.5 + cos * 1.5 + f.get("use", 1) * 0.5 + 3 * (kw > 0 or cos >= COS_MIN * 3)
             if sc > 0:
                 scored.append((sc, f))
         scored.sort(key=lambda x: x[0], reverse=True)
@@ -697,7 +739,7 @@ class MemoryStore:
             cos = self.cos(vec_q, self.embed(content))
             if kw == 0 and cos < COS_MIN:
                 continue
-            sc = kw * 2.0 + cos * 1.5 + img.get("use", 1) * 0.5 + 3 * (kw > 0 or cos >= COS_MIN * 3)
+            sc = kw * 0.5 + cos * 1.5 + img.get("use", 1) * 0.5 + 3 * (kw > 0 or cos >= COS_MIN * 3)
             if sc > 0:
                 scored.append((sc, img))
         scored.sort(key=lambda x: x[0], reverse=True)
