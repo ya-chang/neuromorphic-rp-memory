@@ -12,7 +12,8 @@
   8. 弱点优化专项  — 衰减/轮转/去重/快速路径/截断
   9. v3新功能专项  — 梦境/编号回溯/倒排索引/降级
  10. 回忆准确性专项 — 精确/隔离/时序/模糊/长距/对抗/跨类型/加权/压缩/编号
- 11. Token 用量测量 — 量化 token 节省
+ 11. 大体量对话专项 — 200/500/1000条短对话全链路
+ 12. Token 用量测量 — 量化 token 节省
 """
 import os, sys, time, subprocess
 
@@ -30,6 +31,7 @@ SUITES = [
     ("弱点优化专项", "test_optimize.py"),
     ("v3新功能专项", "test_v3.py"),
     ("回忆准确性专项", "test_accuracy.py"),
+    ("大体量对话专项", "test_large.py"),
     ("Token 用量测量", "test_token_usage.py"),
 ]
 
