@@ -26,10 +26,11 @@ import json, math, os, re, time
 
 from config import (
     RECENT, LAMBDA_CORE, LAMBDA_ACTIVE, LAMBDA_EPHEMERAL, ETA,
-    REM_INTERVAL, K_PROMOTE, COMPRESS_USE, COMP_WIN, TOP_K, RAW_TOP_K,
-    TOKEN_BUDGET, VEC_DIM, SUMMARY_MODEL, EXTRACT_MODEL, API_BASE, API_KEY,
-    RAW_MAX, SUMMARY_CHAR_CAP, MEM_DEDUP_THRESHOLD, RECALL_FAST_HINTS,
-    COS_MIN,
+    REM_INTERVAL, K_PROMOTE, CORE_DEMOTE_K, COMPRESS_USE, COMP_WIN,
+    TOP_K, RAW_TOP_K, TOKEN_BUDGET, VEC_DIM, SUMMARY_MODEL, EXTRACT_MODEL,
+    API_BASE, API_KEY, RAW_MAX, SUMMARY_CHAR_CAP, MEM_DEDUP_THRESHOLD,
+    RECALL_FAST_HINTS, COS_MIN, DREAM_INTERVAL, DREAM_MERGE, DREAM_PRUNE,
+    INDEX_AUTO, INDEX_FILE,
 )
 
 # tau 层级：0=CoreAnchor 永不衰减 / 1=ActiveContext 中速 / 2=EphemeralState 快速
@@ -62,6 +63,7 @@ class MemoryStore:
             "files":  os.path.join(mem_dir, "files", "files.json"),
             "images": os.path.join(mem_dir, "images", "images.json"),
             "per":    os.path.join(mem_dir, "persona.json"),
+            "index":  os.path.join(mem_dir, INDEX_FILE),
         }
         self.stores = {k: self._load(p) for k, p in self.paths.items()}
         self.t_raw  = self.stores["t_raw"]
@@ -69,6 +71,7 @@ class MemoryStore:
         self.files  = self.stores["files"]
         self.images = self.stores["images"]
         self.per    = self.stores["per"]
+        self.index  = self.stores["index"]  # 倒排索引：{term: {sid: [item_keys]}}
 
     # ---------- 文件读写 ----------
     @staticmethod
@@ -86,6 +89,63 @@ class MemoryStore:
         with open(path, "w", encoding="utf-8") as f:
             f.write(json.dumps(data, ensure_ascii=False,
                                separators=(",", ":")))
+
+    # ---------- 倒排索引：关键词 → 条目，加速检索候选过滤 ----------
+    @staticmethod
+    def _index_terms(content):
+        """从内容提取索引词：中文按单字，英文/数字按词。
+        单字索引让"海边日出"的查询能匹配到含"海""边""日""出"的任意内容，
+        支持子串式自然语言检索，而非精确整句匹配。"""
+        terms = set()
+        for w in re.findall(r"[a-zA-Z0-9_]+", content.lower()):
+            terms.add(w)
+        for ch in content:
+            if '\u4e00' <= ch <= '\u9fff':
+                terms.add(ch)
+        return terms
+
+    def _idx_add(self, sid, item_key, content):
+        """把条目键挂到关键词倒排表上。item_key 形如 'raw:{id}' / 'sum:{idx}' / 'mem:{idx}'。"""
+        if not INDEX_AUTO:
+            return
+        for t in self._index_terms(content):
+            self.index.setdefault(t, {}).setdefault(sid, [])
+            if item_key not in self.index[t][sid]:
+                self.index[t][sid].append(item_key)
+
+    def _idx_remove(self, sid, item_key):
+        """从倒排表摘除条目键（轮转/删除时调用）。"""
+        if not INDEX_AUTO:
+            return
+        to_delete = []
+        for t, sids in self.index.items():
+            if sid in sids and item_key in sids[sid]:
+                sids[sid].remove(item_key)
+                if not sids[sid]:
+                    del sids[sid]
+                    to_delete.append(t)
+        for t in to_delete:
+            del self.index[t]
+
+    def _idx_save(self):
+        if INDEX_AUTO:
+            self._save("index")
+
+    def _idx_candidates(self, sid, terms):
+        """用倒排索引取候选条目键：命中任一关键词的条目。
+        查询词展开为单字扩展匹配（中文按字），支持子串式检索。
+        返回 set，空集表示无任何命中（仍可走纯向量检索）。"""
+        cand = set()
+        # 展开查询词：完整词 + 中文单字
+        expanded = set(terms)
+        for t in terms:
+            for ch in t:
+                if '\u4e00' <= ch <= '\u9fff':
+                    expanded.add(ch)
+        for t in expanded:
+            if t in self.index and sid in self.index[t]:
+                cand.update(self.index[t][sid])
+        return cand
 
     def call_llm(self, prompt, model):
         import requests
@@ -146,20 +206,148 @@ class MemoryStore:
         item["lr"] = cur_turn
 
     def _consolidate(self, session_id):
-        """REM 巩固：每 REM_INTERVAL 轮，k≥K_PROMOTE 的 Active 晋升 Core。"""
+        """REM 巩固：每 REM_INTERVAL 轮，k≥K_PROMOTE 的 Active 晋升 Core。
+        若 CORE_DEMOTE_K>0，长期未命中的 Core 条目降回 Active，防 Core 无限膨胀。"""
         cur = self._current_turn(session_id)
         if cur == 0 or cur % REM_INTERVAL != 0:
             return
         comp = self.t_comp.setdefault(session_id, {})
         promoted = 0
+        demoted = 0
         for bucket in ("sum", "mem"):
             for item in comp.get(bucket, []):
-                if item.get("tau") == TAU_ACTIVE and item.get("k", 0) >= K_PROMOTE:
+                tau = item.get("tau", TAU_ACTIVE)
+                k = item.get("k", 0)
+                lr = item.get("lr", 0)
+                # 晋升：Active 且 k 达标
+                if tau == TAU_ACTIVE and k >= K_PROMOTE:
                     item["tau"] = TAU_CORE
                     item["w"] = 1.0
                     promoted += 1
-        if promoted:
+                # 降级：Core 且长期未命中（CORE_DEMOTE_K>0 时生效）
+                elif tau == TAU_CORE and CORE_DEMOTE_K > 0:
+                    if cur - lr > CORE_DEMOTE_K:
+                        item["tau"] = TAU_ACTIVE
+                        demoted += 1
+        if promoted or demoted:
             self._save("t_comp")
+
+    # ---------- 梦境主动整理（参考 DSH compaction 锁式压缩） ----------
+    def dream(self, session_id):
+        """主动梦境：离线深度整理，不占对话 token。
+
+        参考 DSH compaction 的锁式压缩思路，在后台做三件事：
+        1. 合并重叠摘要区间（DREAM_MERGE）
+        2. 清理极低权重 Ephemeral 条目（DREAM_PRUNE）
+        3. 巩固晋升高 k 记忆
+
+        返回梦境报告 dict，可记日志，不进上下文。
+        """
+        cur = self._current_turn(session_id)
+        comp = self.t_comp.setdefault(session_id, {})
+        report = {"turn": cur, "merged": 0, "pruned": 0,
+                  "promoted": 0, "summaries_before": 0,
+                  "summaries_after": 0}
+
+        # ① 清理极低权重 Ephemeral（先做，后续操作都在清理后的列表上）
+        if DREAM_PRUNE:
+            pruned = 0
+            for bucket in ("sum", "mem"):
+                kept = []
+                for item in comp.get(bucket, []):
+                    if item.get("tau") == TAU_EPHEMERAL:
+                        w = self._decay(TAU_EPHEMERAL, item.get("k", 0),
+                                        item.get("lr", 0), cur)
+                        if w < 0.05:
+                            pruned += 1
+                            continue
+                    kept.append(item)
+                comp[bucket] = kept
+            report["pruned"] = pruned
+
+        # ② 合并重叠摘要区间（在清理后的列表上操作）
+        sums = comp.get("sum", [])
+        report["summaries_before"] = len(sums)
+        if DREAM_MERGE and len(sums) > 1:
+            sums.sort(key=lambda s: (s.get("from", 0), s.get("to", 0)))
+            merged = []
+            for s in sums:
+                if merged and s.get("from", 0) <= merged[-1].get("to", 0) + 1:
+                    old = merged[-1]
+                    old["c"] = (old["c"] + "；" + s["c"])[:200]
+                    old["to"] = max(old.get("to", 0), s.get("to", 0))
+                    old["src_ids"] = sorted(set(old.get("src_ids", []) + s.get("src_ids", [])))
+                    old["k"] = max(old.get("k", 0), s.get("k", 0))
+                    old["imp"] = max(old.get("imp", 5), s.get("imp", 5))
+                    report["merged"] += 1
+                else:
+                    merged.append(s)
+            comp["sum"] = merged
+            sums = merged
+
+        # ③ 巩固晋升（对清理+合并后的列表操作）
+        for item in sums + comp.get("mem", []):
+            if item.get("tau") == TAU_ACTIVE and item.get("k", 0) >= K_PROMOTE:
+                item["tau"] = TAU_CORE
+                item["w"] = 1.0
+                report["promoted"] += 1
+
+        report["summaries_after"] = len(sums)
+        self._save("t_comp")
+        # 梦境后重建倒排索引（区间合并导致条目变化）
+        self._rebuild_index(session_id)
+        self._idx_save()
+        return report
+
+    def _rebuild_index(self, sid):
+        """重建指定会话的完整倒排索引（压缩合并/轮转后调用）。"""
+        if not INDEX_AUTO:
+            return
+        # 先收集要清理的键，再统一删除，避免遍历时改字典
+        to_delete = []
+        for t, sids in self.index.items():
+            if sid in sids:
+                to_delete.append(t)
+        for t in to_delete:
+            del self.index[t][sid]
+            if not self.index[t]:
+                del self.index[t]
+        # 重建原文索引
+        for m in self.t_raw.get(sid, []):
+            self._idx_add(sid, f"raw:{m['id']}", m["c"])
+        # 重建摘要索引
+        for i, s in enumerate(self.t_comp.get(sid, {}).get("sum", [])):
+            self._idx_add(sid, f"sum:{i}", s["c"])
+        # 重建记忆索引
+        for i, m in enumerate(self.t_comp.get(sid, {}).get("mem", [])):
+            self._idx_add(sid, f"mem:{i}", m["c"])
+
+    # ---------- 编号回溯：压缩条目精确对应原文 ----------
+    def get_original(self, session_id, src_id):
+        """通过原文编号回溯获取原文内容。
+        返回 dict {id, r, c} 或 None（原文已被轮转淘汰）。"""
+        for m in self.t_raw.get(session_id, []):
+            if m["id"] == src_id:
+                return {"id": m["id"], "r": m["r"], "c": m["c"]}
+        return None
+
+    def locate_compressed(self, session_id, src_id):
+        """定位某原文编号属于哪个压缩条目。
+        返回 (entry_index, entry) 或 (None, None)。"""
+        for i, s in enumerate(self.t_comp.get(session_id, {}).get("sum", [])):
+            src_ids = s.get("src_ids", [])
+            if src_id in src_ids:
+                return i, s
+        return None, None
+
+    def list_compressed_ids(self, session_id):
+        """列出压缩库中所有被压缩的原文编号，用于回溯审计。
+        返回 {src_id: (seq, from, to)} 字典。"""
+        result = {}
+        for s in self.t_comp.get(session_id, {}).get("sum", []):
+            for sid in s.get("src_ids", []):
+                result[sid] = (s.get("seq", 0), s.get("from"), s.get("to"))
+        return result
 
     def _score(self, content, terms, vec_q, item, cur_turn):
         """融合排序：关键词命中·权重 + 向量余弦 + 重要性加成 + 巩固指数。
@@ -189,6 +377,8 @@ class MemoryStore:
         msgs.append({"id": (msgs[-1]["id"] + 1) if msgs else 1,
                      "r": role, "c": content,
                      "ts": int(time.time()), "use": 0})
+        # 倒排索引：新原文入索引
+        self._idx_add(session_id, f"raw:{msgs[-1]['id']}", content)
         # 原文轮转：超上限时淘汰 use 最低的旧原文，保留最近与高活跃条目
         if len(msgs) > RAW_MAX:
             # 按 use 升序排序，use 最低的排在前面先淘汰
@@ -198,10 +388,18 @@ class MemoryStore:
             recent = msgs[-keep_recent:]
             old.sort(key=lambda m: (m.get("use", 0), m["id"]))
             keep = old[len(old) // 2:] + recent  # 淘汰一半最旧且最低活跃的
+            # 清理被淘汰原文的倒排索引
+            for m in old[:len(old) // 2]:
+                self._idx_remove(session_id, f"raw:{m['id']}")
             # 重新排序保持 id 递增
             keep.sort(key=lambda m: m["id"])
             msgs[:] = keep
         self._save("t_raw")
+        # 索引只更新内存，不落盘——写入路径高频，落盘留到检索/梦境时统一保存
+        # 梦境触发：达到间隔时主动整理
+        cur = self._current_turn(session_id)
+        if cur > 0 and cur % DREAM_INTERVAL == 0:
+            self.dream(session_id)
 
     def recent_text(self, session_id, limit=RECENT):
         return self.t_raw.get(session_id, [])[-limit:]
@@ -239,8 +437,11 @@ class MemoryStore:
 
     def _maybe_compress(self, session_id, raw_hits):
         """活跃度驱动：命中原文 use 达阈值 -> 压缩进压缩库，原文保留垫底。
-        压缩条目初始权重 w=1.0、k=0、tau=Active。"""
+        压缩条目初始权重 w=1.0、k=0、tau=Active。
+        压缩条目带 src_ids 精确记录被压缩原文编号，可一键回溯定位。
+        压缩过程参考 DSH compaction：start→summary→end 锁式记录。"""
         cur = self._current_turn(session_id)
+        comp_seq = 0  # 压缩序号，用于编号回溯
         for h in raw_hits:
             if h["use"] < COMPRESS_USE:
                 continue
@@ -254,20 +455,31 @@ class MemoryStore:
             if not msgs:
                 continue
             texts = [f"{m['r']}: {m['c']}" for m in msgs]
+            # 锁式压缩：记录 start
+            comp_seq += 1
+            # 摘要生成
             try:
                 digest = self.call_llm(
                     SUMMARY_PROMPT + "\n".join(texts), SUMMARY_MODEL)
             except Exception:
                 digest = self._local_summary(texts)
             comp = self.t_comp.setdefault(session_id, {})
-            comp.setdefault("sum", []).append(
-                {"c": digest, "from": start, "to": end,
-                 "ts": int(time.time()), "w": 1.0, "k": 0,
-                 "tau": TAU_ACTIVE, "lr": cur, "imp": 5,
-                 "lu": int(time.time())})
+            sums = comp.setdefault("sum", [])
+            # src_ids：精确记录被压缩原文编号，支持编号回溯定位
+            src_ids = [m["id"] for m in msgs]
+            entry = {"c": digest, "from": start, "to": end,
+                     "src_ids": src_ids, "seq": comp_seq,
+                     "ts": int(time.time()), "w": 1.0, "k": 0,
+                     "tau": TAU_ACTIVE, "lr": cur, "imp": 5,
+                     "lu": int(time.time()),
+                     "state": "done"}  # state: done=压缩完成
+            sums.append(entry)
+            # 倒排索引：压缩摘要入索引
+            self._idx_add(session_id, f"sum:{len(sums)-1}", digest)
             for m in self.extract_memories(texts):
                 self.store_memory(session_id, cur=cur, **m)
             self._save("t_comp")
+            self._idx_save()
 
     # ---------- L2 条目抽取 ----------
     def extract_memories(self, texts):
@@ -314,10 +526,14 @@ class MemoryStore:
         mem = comp.setdefault("mem", [])
         if action == "delete":
             mem[:] = [m for m in mem if m["c"] != content]
+            # 重建该会话记忆索引
+            self._rebuild_mem_index(session_id, mem)
             self._save("t_comp")
+            self._idx_save()
             return
         if action == "update" and old_content:
             mem[:] = [m for m in mem if m["c"] != old_content]
+            self._rebuild_mem_index(session_id, mem)
         # 语义去重：与已有条目余弦相似度超阈值则合并，不重复写入
         vec_c = self.embed(content)
         for m in mem:
@@ -337,18 +553,35 @@ class MemoryStore:
                         "w": 1.0, "k": 0, "tau": TAU_ACTIVE,
                         "lr": cur, "imp": importance,
                         "lu": int(time.time())})
+            # 倒排索引：新记忆入索引
+            self._idx_add(session_id, f"mem:{len(mem)-1}", content)
         self._save("t_comp")
+        self._idx_save()
+
+    def _rebuild_mem_index(self, sid, mem):
+        """重建记忆桶的倒排索引（删除/更新后索引偏移，需重建）。"""
+        for i, m in enumerate(mem):
+            self._idx_add(sid, f"mem:{i}", m["c"])
 
     # ---------- 文字检索：压缩库优先，原文库兜底 ----------
     def _search_comp(self, session_id, terms, vec_q, top_k):
         cur = self._current_turn(session_id)
         comp = self.t_comp.get(session_id, {})
+        sums = comp.get("sum", [])
+        mems = comp.get("mem", [])
+        # 倒排索引过滤候选：只评分命中关键词的条目，省算力
+        cand = self._idx_candidates(session_id, terms) if INDEX_AUTO else set()
+        sums_cand = {i: s for i, s in enumerate(sums)
+                     if not cand or f"sum:{i}" in cand}
+        mems_cand = {i: m for i, m in enumerate(mems)
+                     if not cand or f"mem:{i}" in cand}
+        # 候选为空但有条目时，仍全量扫描（纯向量兜底）
         scored = []
-        for s in comp.get("sum", []):
+        for i, s in sums_cand.items():
             sc = self._score(s["c"], terms, vec_q, s, cur)
             if sc > 0:
                 scored.append((sc, s, "summary"))
-        for m in comp.get("mem", []):
+        for i, m in mems_cand.items():
             sc = self._score(m["c"], terms, vec_q, m, cur)
             if sc > 0:
                 scored.append((sc, m, "memory"))
@@ -359,19 +592,27 @@ class MemoryStore:
 
     def _search_raw(self, session_id, terms, vec_q, top_k):
         """原文兜底检索：关键词 + 向量 + 衰减权重。
-        旧原文权重低，自然不会压过活跃摘要，与压缩库评分体系一致。
-        相关性门槛：无关键词且向量不够近的原文直接过滤。"""
+        原文用 Active 衰减（半衰期~139轮），保持兜底可检索性；
+        旧原文权重自然降低，不会压过活跃摘要，与压缩库评分体系一致。
+        相关性门槛：无关键词且向量不够近的原文直接过滤。
+        倒排索引过滤候选，加速大库检索。"""
         cur = self._current_turn(session_id)
         msgs = self.t_raw.get(session_id, [])
+        # 倒排索引过滤候选
+        cand = self._idx_candidates(session_id, terms) if INDEX_AUTO else set()
         scored = []
         for m in msgs:
+            item_key = f"raw:{m['id']}"
+            # 有索引候选时，只评分候选；无候选时全量扫描（纯向量兜底）
+            if cand and item_key not in cand:
+                continue
             kw = sum(1 for t in terms if t in m["c"].lower())
             cos = self.cos(vec_q, self.embed(m["c"]))
             if kw == 0 and cos < COS_MIN:
                 continue
-            # 原文用 TAU_EPHEMERAL 衰减；未命中的用出生轮次，命中的用最后命中轮次
+            # 原文用 Active 衰减，保持兜底可检索性；未命中的用出生轮次，命中的用最后命中轮次
             lr = m.get("lr", (m["id"] - 1) // 2)
-            w = self._decay(TAU_EPHEMERAL, m.get("use", 0), lr, cur)
+            w = self._decay(TAU_ACTIVE, m.get("use", 0), lr, cur)
             sc = (kw * 2.0 + cos * 1.5) * w
             if sc > 0:
                 scored.append((sc, m))
@@ -383,7 +624,8 @@ class MemoryStore:
     def retrieve_text(self, session_id, query,
                       comp_k=TOP_K, raw_k=RAW_TOP_K):
         """返回 (命中列表, 命中层)。压缩库优先，原文库兜底。
-        命中压缩库条目 -> LTP 强化；命中原文 -> use+1 并触发压缩。"""
+        命中压缩库条目 -> LTP 强化；命中原文 -> use+1 并触发压缩。
+        检索后持久化倒排索引（写入路径只更新内存不落盘，此处统一保存）。"""
         terms = self._terms(query)
         vec_q = self.embed(query)
         cur = self._current_turn(session_id)
@@ -398,14 +640,17 @@ class MemoryStore:
                             self._ltp(item, cur)
                             item["lu"] = int(time.time())
             self._save("t_comp")
+            self._idx_save()
             self._consolidate(session_id)
             return hits, "compressed"
         hits = self._search_raw(session_id, terms, vec_q, raw_k)
         if hits:
             self._bump_use(session_id, hits)
             self._maybe_compress(session_id, hits)
+            self._idx_save()
             self._consolidate(session_id)
             return hits, "raw"
+        self._idx_save()
         return [], None
 
     # ---------- 文件库：条目定位 ----------

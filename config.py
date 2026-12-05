@@ -20,10 +20,16 @@ ETA = 0.15             # 巩固减速系数：λ_eff = λ_base · e^(-η·k)
 # ---- 巩固晋升 ----
 REM_INTERVAL = 10     # 每多少轮跑一次巩固
 K_PROMOTE = 10        # 巩固指数达到此值晋升 CoreAnchor
+CORE_DEMOTE_K = 0     # Core 降级阈值：0=永不降级；设为正数时，Core 条目 k 经衰减降到此值以下降回 Active，防 Core 无限膨胀
 
 # ---- 压缩触发（活跃度驱动，保留原文） ----
 COMPRESS_USE = 3     # 原文命中次数达到此值触发压缩（兜底阈值）
 COMP_WIN = 30        # 单次压缩窗口最大条数
+
+# ---- 梦境主动整理（参考 DSH compaction 锁式压缩） ----
+DREAM_INTERVAL = 50  # 每多少轮触发一次主动梦境（比 REM 更深层整理）
+DREAM_MERGE = True   # 梦境时合并重叠摘要区间
+DREAM_PRUNE = True   # 梦境时清理极低权重 Ephemeral 条目
 
 # ---- 检索召回 ----
 TOP_K = 5           # 压缩库召回条数
@@ -50,6 +56,10 @@ RECALL_FAST_HINTS = [
 # ---- 本地向量 ----
 VEC_DIM = 128       # 字符 bigram 哈希向量维度
 COS_MIN = 0.05      # 向量余弦最低门槛，低于此值且无关键词命中视为无关，直接过滤
+
+# ---- 倒排索引 + 编号回溯 ----
+INDEX_AUTO = True    # 写入时自动维护倒排索引，加速关键词检索
+INDEX_FILE = "index.json"  # 倒排索引持久化文件名
 
 # ---- 模型分工 ----
 SUMMARY_MODEL = "CHAT_MODEL"    # 主模型：摘要，保角色扮演质量

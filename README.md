@@ -23,11 +23,20 @@
 在 NMAFC 魔改基础上，针对实际运行暴露的弱点做了 6 项优化：
 
 - **相关性门槛**：`_score` 引入 `COS_MIN` 门槛，无关键词且向量不够近的条目直接过滤。修复了旧版"重要性基础分让无关条目永远命中、原文兜底路径永远走不到、压缩永不触发"的致命弱点
-- **原文衰减权重**：原文兜底检索加入 Ebbinghaus 衰减，旧原文权重自然下沉，不会压过活跃摘要，压缩库与原文库评分体系统一
+- **原文衰减权重**：原文兜底检索加入 Ebbinghaus 衰减（Active 层，半衰期~139轮），旧原文权重自然下沉，保持兜底可检索性
 - **原文库轮转**：`RAW_MAX` 上限，超限自动淘汰低活跃旧原文，保留最近 + 高活跃条目，防止 raw.json 无限膨胀
 - **记忆语义去重**：`MEM_DEDUP_THRESHOLD` 余弦阈值，相似条目合并不重复写入，触发 LTP 强化，省存储省 token
 - **回忆触发快速路径**：寒暄短句（"你好""嗯""好的"等）直接本地拦截不走 LLM，回忆词直接触发不走 LLM，86% 的消息零 token 消耗
 - **摘要逐条截断**：摘要按重要性+活跃度排序后逐条保留，单条截断到 `SUMMARY_CHAR_CAP`，不再整段丢弃浪费预算
+
+## v3 升级（梦境 / 搜索引擎 / 编号回溯 / 降级）
+
+参考 DSH `dsh-compaction` 的锁式压缩机制（start→summary→end、影子保留、工具配对边界），做了 4 项深度升级：
+
+- **梦境主动整理**：每 `DREAM_INTERVAL` 轮后台静默触发，三件事全自动——合并重叠摘要区间、清理极低权重 Ephemeral 条目、巩固晋升高 k 记忆。返回梦境报告可记日志，不占对话 token。参考 DSH 的离线 consolidation 思路
+- **倒排搜索引擎**：中文按单字建倒排索引（`index.json`），英文/数字按词。查询时展开单字扩展匹配，支持"海边日出"这种子串式自然语言检索。写入路径只更新内存索引，检索时统一持久化，高频写入不拖性能
+- **编号回溯**：每个压缩条目带 `src_ids` 精确记录被压缩原文编号 + `seq` 压缩序号。`get_original()` 一键回溯原文、`locate_compressed()` 定位压缩条目、`list_compressed_ids()` 审计全部被压缩编号
+- **Core 降级机制**：`CORE_DEMOTE_K` 设为正数时，长期未命中的 Core 条目自动降回 Active，防止 Core 层无限膨胀。默认 0=永不降级
 
 ## 目录结构
 
@@ -46,6 +55,7 @@ roleplay-memory/
 │   ├── test_depth.py           # 深度测试（边界/极端）
 │   ├── test_heavy.py           # 重度测试（大数据/性能）
 │   ├── test_optimize.py        # 弱点优化专项测试
+│   ├── test_v3.py              # v3新功能专项（梦境/索引/回溯/降级）
 │   ├── test_token_usage.py     # Token 用量测量
 │   └── run_all.py              # 统一运行器
 ├── requirements.txt
@@ -57,9 +67,10 @@ roleplay-memory/
 ```
 memory/
 ├── persona.json              # 角色设定（常驻）
+├── index.json                # 倒排搜索引擎（中文单字 + 英文词 → 条目键）
 ├── text/
 │   ├── raw.json              # 文字原文库（全量保留，永不删除）
-│   └── compressed.json       # 文字压缩库（含权重/巩固指数/层级）
+│   └── compressed.json       # 文字压缩库（含权重/巩固指数/层级/src_ids编号）
 ├── files/
 │   └── files.json            # 文件库（路径 + 条目定位）
 └── images/
@@ -148,6 +159,28 @@ store.add_image("s1", "/img/avatar.png", "剑灵少女立绘", "立绘,少女")
 merged = store.retrieve_all("s1", "海边日出")
 ```
 
+## 编号回溯（搜索引擎定位）
+
+压缩条目带 `src_ids` 精确编号，可一键回溯定位原文：
+
+```python
+# 通过编号回溯原文
+original = store.get_original("s1", src_id=5)
+# → {"id": 5, "r": "user", "c": "第5轮 海边日出计划细节"}
+
+# 定位某原文属于哪个压缩条目
+idx, entry = store.locate_compressed("s1", src_id=5)
+# → (0, {"c": "摘要...", "from": 1, "to": 10, "src_ids": [...], "seq": 1, ...})
+
+# 审计全部被压缩的原文编号
+all_ids = store.list_compressed_ids("s1")
+# → {1: (1, 1, 10), 2: (1, 1, 10), ..., 11: (2, 11, 20), ...}
+
+# 主动梦境（手动触发深度整理）
+report = store.dream("s1")
+# → {"turn": 50, "merged": 2, "pruned": 1, "promoted": 3, ...}
+```
+
 ## 策略参数（config.py）
 
 | 参数 | 默认 | 说明 |
@@ -158,8 +191,12 @@ merged = store.retrieve_all("s1", "海边日出")
 | `ETA` | 0.15 | 巩固减速系数 |
 | `REM_INTERVAL` | 10 | 每多少轮跑一次巩固 |
 | `K_PROMOTE` | 10 | 巩固指数达此值晋升 CoreAnchor |
+| `CORE_DEMOTE_K` | 0 | Core 降级阈值：0=永不降级；正数时长期未命中降回 Active |
 | `COMPRESS_USE` | 3 | 原文命中次数达此值才压缩 |
 | `COMP_WIN` | 30 | 单次压缩窗口最大条数 |
+| `DREAM_INTERVAL` | 50 | 每多少轮触发一次主动梦境 |
+| `DREAM_MERGE` | True | 梦境时合并重叠摘要区间 |
+| `DREAM_PRUNE` | True | 梦境时清理极低权重 Ephemeral |
 | `RECENT` | 15 | 最近原文进上下文条数 |
 | `TOP_K` | 5 | 压缩库召回条数 |
 | `RAW_TOP_K` | 8 | 原文库兜底召回条数 |
@@ -169,6 +206,7 @@ merged = store.retrieve_all("s1", "海边日出")
 | `MEM_DEDUP_THRESHOLD` | 0.80 | 记忆语义去重余弦阈值 |
 | `VEC_DIM` | 128 | 本地向量维度 |
 | `COS_MIN` | 0.05 | 向量余弦最低门槛（相关性过滤） |
+| `INDEX_AUTO` | True | 写入时自动维护倒排索引 |
 | `SUMMARY_MODEL` | CHAT_MODEL | 摘要用主模型 |
 | `EXTRACT_MODEL` | SMALL_MODEL | 抽取与判断用小模型 |
 
@@ -182,22 +220,27 @@ should_recall() —— 关键词命中 → 直接检索；未命中 → 小模�
   │
   ▼
 retrieve_text()（横向·文字库）
+  ├─ 倒排搜索引擎：中文单字 + 英文词 → 候选条目过滤
+  │
   ├─ ① 压缩库：关键词·权重 + 向量融合命中
   │     命中 → LTP 强化（w=1, k+1, 时钟重置）→ 巩固检查 → 返回 "compressed"
   │
   └─ ② 原文库兜底：关键词 + 向量命中
          │
          ▼
-         use+1 → 达阈值触发压缩（原文保留垫底）
+         use+1 → 达阈值触发压缩（原文保留垫底，压缩条目带 src_ids 编号）
          │
          ▼
-         巩固检查 → 返回 "raw"，并回填压缩库
+         巩固检查 → 梦境检查（达 DREAM_INTERVAL 触发主动整理）
+         │
+         ▼
+         返回 "raw"，并回填压缩库
 ```
 
 ## 测试
 
 ```bash
-# 运行全部 9 套件
+# 运行全部 10 套件
 python tests/run_all.py
 
 # 或单独运行
@@ -209,6 +252,7 @@ python tests/test_comprehensive.py # 综合：全功能集成联动
 python tests/test_depth.py        # 深度：边界/极端/特殊字符
 python tests/test_heavy.py        # 重度：大数据量/性能压力
 python tests/test_optimize.py     # 弱点优化专项：衰减/轮转/去重/快速路径/截断
+python tests/test_v3.py           # v3新功能：梦境/编号回溯/倒排索引/降级
 python tests/test_token_usage.py  # Token 用量测量
 ```
 
