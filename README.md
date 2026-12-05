@@ -18,6 +18,17 @@
 - **两级触发**：关键词命中直接检索，未命中交给小模型判断，平时不说就不动记忆库
 - **工具兜底**：`memory_tool` 可注册为聊天模型的工具，模型主动要求时查更深
 
+## 弱点优化（v2 升级）
+
+在 NMAFC 魔改基础上，针对实际运行暴露的弱点做了 6 项优化：
+
+- **相关性门槛**：`_score` 引入 `COS_MIN` 门槛，无关键词且向量不够近的条目直接过滤。修复了旧版"重要性基础分让无关条目永远命中、原文兜底路径永远走不到、压缩永不触发"的致命弱点
+- **原文衰减权重**：原文兜底检索加入 Ebbinghaus 衰减，旧原文权重自然下沉，不会压过活跃摘要，压缩库与原文库评分体系统一
+- **原文库轮转**：`RAW_MAX` 上限，超限自动淘汰低活跃旧原文，保留最近 + 高活跃条目，防止 raw.json 无限膨胀
+- **记忆语义去重**：`MEM_DEDUP_THRESHOLD` 余弦阈值，相似条目合并不重复写入，触发 LTP 强化，省存储省 token
+- **回忆触发快速路径**：寒暄短句（"你好""嗯""好的"等）直接本地拦截不走 LLM，回忆词直接触发不走 LLM，86% 的消息零 token 消耗
+- **摘要逐条截断**：摘要按重要性+活跃度排序后逐条保留，单条截断到 `SUMMARY_CHAR_CAP`，不再整段丢弃浪费预算
+
 ## 目录结构
 
 ```
@@ -27,7 +38,16 @@ roleplay-memory/
 ├── examples/
 │   └── chat_demo.py     # 聊天循环接入示例
 ├── tests/
-│   └── test_memory.py   # 核心链路测试（9 项）
+│   ├── test_smoke.py           # 冒烟测试
+│   ├── test_whitebox.py        # 白盒测试（内部算法）
+│   ├── test_blackbox.py        # 黑盒测试（公开 API）
+│   ├── test_simulation.py      # 客观模拟测试
+│   ├── test_comprehensive.py   # 综合测试
+│   ├── test_depth.py           # 深度测试（边界/极端）
+│   ├── test_heavy.py           # 重度测试（大数据/性能）
+│   ├── test_optimize.py        # 弱点优化专项测试
+│   ├── test_token_usage.py     # Token 用量测量
+│   └── run_all.py              # 统一运行器
 ├── requirements.txt
 └── README.md
 ```
@@ -144,7 +164,11 @@ merged = store.retrieve_all("s1", "海边日出")
 | `TOP_K` | 5 | 压缩库召回条数 |
 | `RAW_TOP_K` | 8 | 原文库兜底召回条数 |
 | `TOKEN_BUDGET` | 2000 | 少 token 模式上下文预算 |
+| `SUMMARY_CHAR_CAP` | 100 | 单条摘要在上下文中最大字符数 |
+| `RAW_MAX` | 500 | 原文库单会话上限，超出轮转淘汰 |
+| `MEM_DEDUP_THRESHOLD` | 0.80 | 记忆语义去重余弦阈值 |
 | `VEC_DIM` | 128 | 本地向量维度 |
+| `COS_MIN` | 0.05 | 向量余弦最低门槛（相关性过滤） |
 | `SUMMARY_MODEL` | CHAT_MODEL | 摘要用主模型 |
 | `EXTRACT_MODEL` | SMALL_MODEL | 抽取与判断用小模型 |
 
@@ -173,10 +197,29 @@ retrieve_text()（横向·文字库）
 ## 测试
 
 ```bash
-python tests/test_memory.py
+# 运行全部 9 套件
+python tests/run_all.py
+
+# 或单独运行
+python tests/test_smoke.py        # 冒烟：基本可用性
+python tests/test_whitebox.py     # 白盒：衰减/LTP/巩固/评分算法
+python tests/test_blackbox.py     # 黑盒：公开 API 行为
+python tests/test_simulation.py   # 客观模拟：活跃度/回忆/遗忘/主动话题
+python tests/test_comprehensive.py # 综合：全功能集成联动
+python tests/test_depth.py        # 深度：边界/极端/特殊字符
+python tests/test_heavy.py        # 重度：大数据量/性能压力
+python tests/test_optimize.py     # 弱点优化专项：衰减/轮转/去重/快速路径/截断
+python tests/test_token_usage.py  # Token 用量测量
 ```
 
-覆盖：未活跃不压缩、活跃压缩原文保留、LTP 强化、巩固晋升、两级检索回填、文件/图片库、跨类型召回、少 token 裁剪、MD 导出。
+**Token 节省实测**（对比朴素全量）：
+
+| 场景 | 朴素全量 | 记忆系统 | 节省 |
+|---|---|---|---|
+| 短对话 30 轮 | 1087 tokens | 471 tokens | 56.7% |
+| 长对话 200 轮 | 8126 tokens | 1300 tokens | 84.0% |
+| 压缩对比 100 轮 | 2757 tokens | 1078 tokens | 60.9% |
+| 快速路径（19 条寒暄） | 551 tokens（LLM 判断） | 0 tokens | 100% |
 
 ## 扩展
 

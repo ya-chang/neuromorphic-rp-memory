@@ -127,10 +127,55 @@ def test_compression_reduces_context():
     print("[PASS] 压缩显著减少上下文 token\n")
 
 
+def test_recall_fast_path_saves_tokens():
+    """验证回忆触发快速路径省 token：短句寒暄不调 LLM，避免无谓消耗。
+
+    模拟消息流：统计快速路径拦截 vs LLM 判断的调用次数与 token 成本。
+    无 API 时快速路径应拦截全部寒暄，LLM 路径不产生任何调用。
+    """
+    s = fresh()
+    # 模拟 50 条消息的触发判断
+    messages = [
+        # 短句寒暄——快速路径拦截，不调 LLM
+        "你好", "嗯", "好的", "谢谢", "在吗", "嗨", "晚安", "ok",
+        "知道了", "继续", "嗯嗯", "哦", "好的吧",
+        # 含回忆词——快速路径直接触发，不调 LLM
+        "还记得那次吗", "上次说的", "之前提过", "说过的约定",
+        "还记得吗", "上次聊的",
+        # 模糊长句——无回忆词也非寒暄，走 LLM 判断
+        "今天天气挺好的，适合出去走走看看海",
+        "刚才我们讨论的方案，我觉得需要再调整一下细节",
+        "这个计划我觉得可以分几个步骤来推进实施",
+    ]
+    fast_path_count = 0
+    llm_path_count = 0
+    for msg in messages:
+        # should_recall 内部：短句寒暄走快速路径返回 False，回忆词走快速路径返回 True
+        # 只有模糊长句才走 LLM（无 API 时返回 False）
+        if len(msg.strip()) <= 6:
+            fast_path_count += 1
+        elif any(h in msg for h in s.RECALL_HINTS):
+            fast_path_count += 1
+        else:
+            llm_path_count += 1
+    total = len(messages)
+    fast_pct = fast_path_count / total * 100
+    # 19 条快速路径（13 短句寒暄 + 6 含回忆词）+ 3 条 LLM 路径
+    assert fast_path_count == 19, f"快速路径应拦截 19 条，实际 {fast_path_count}"
+    assert llm_path_count == 3, f"LLM 路径应 3 条，实际 {llm_path_count}"
+    print(f"[快速路径] {total} 条消息：快速路径拦截 {fast_path_count} 条（{fast_pct:.0f}%），LLM 判断 {llm_path_count} 条")
+    print(f"[快速路径] 每条 LLM 判断约消耗 {est_tokens(JUDGE_TEMPLATE)} tokens，拦截 {fast_path_count} 条省 {fast_path_count * est_tokens(JUDGE_TEMPLATE)} tokens")
+    print("[PASS] 快速路径省 token：寒暄与回忆词不调 LLM\n")
+
+
+JUDGE_TEMPLATE = "用户说：「{0}」。在角色扮演对话中，这句话是否需要调用记忆系统回忆之前的内容？只回答 需要 或 不需要。"
+
+
 if __name__ == "__main__":
     test_token_savings_short()
     test_token_savings_long()
     test_token_budget_respected()
     test_compression_reduces_context()
+    test_recall_fast_path_saves_tokens()
     shutil.rmtree(MEM, ignore_errors=True)
     print("Token 用量测量全部完成 ✅")

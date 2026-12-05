@@ -9,7 +9,8 @@
   5. 综合测试      — 全功能集成
   6. 深度测试      — 边界与极端场景
   7. 重度测试      — 大数据量与性能
-  8. Token 用量测量 — 量化 token 节省
+  8. 弱点优化专项  — 衰减/轮转/去重/快速路径/截断
+  9. Token 用量测量 — 量化 token 节省
 """
 import os, sys, time, subprocess
 
@@ -24,6 +25,7 @@ SUITES = [
     ("综合测试", "test_comprehensive.py"),
     ("深度测试", "test_depth.py"),
     ("重度测试", "test_heavy.py"),
+    ("弱点优化专项", "test_optimize.py"),
     ("Token 用量测量", "test_token_usage.py"),
 ]
 

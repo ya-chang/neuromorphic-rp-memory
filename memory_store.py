@@ -28,6 +28,8 @@ from config import (
     RECENT, LAMBDA_CORE, LAMBDA_ACTIVE, LAMBDA_EPHEMERAL, ETA,
     REM_INTERVAL, K_PROMOTE, COMPRESS_USE, COMP_WIN, TOP_K, RAW_TOP_K,
     TOKEN_BUDGET, VEC_DIM, SUMMARY_MODEL, EXTRACT_MODEL, API_BASE, API_KEY,
+    RAW_MAX, SUMMARY_CHAR_CAP, MEM_DEDUP_THRESHOLD, RECALL_FAST_HINTS,
+    COS_MIN,
 )
 
 # tau 层级：0=CoreAnchor 永不衰减 / 1=ActiveContext 中速 / 2=EphemeralState 快速
@@ -160,15 +162,21 @@ class MemoryStore:
             self._save("t_comp")
 
     def _score(self, content, terms, vec_q, item, cur_turn):
-        """融合排序：关键词命中·权重 + 向量余弦 + 重要性 + 巩固指数。
+        """融合排序：关键词命中·权重 + 向量余弦 + 重要性加成 + 巩固指数。
+
+        相关性门槛：关键词为 0 且向量余弦低于 COS_MIN 的条目直接返回 0，
+        避免重要性基础分让无关条目永远命中，吃掉原文兜底路径。
         权重 w 已含衰减，高活跃度自然浮到前列。"""
         kw = sum(1 for t in terms if t in content.lower())
         cos = self.cos(vec_q, self.embed(content))
+        # 相关性门槛：无关键词且向量不够近，直接判为无关
+        if kw == 0 and cos < COS_MIN:
+            return 0.0
         w = self._decay(item.get("tau", TAU_ACTIVE),
                         item.get("k", 0), item.get("lr", 0), cur_turn)
         imp = item.get("imp", 5)
         k = item.get("k", 0)
-        return kw * 2.0 * w + cos * 1.5 + imp + k * 0.05
+        return kw * 2.0 * w + cos * 1.5 + imp * 0.1 + k * 0.05
 
     # ---------- L3 角色设定 ----------
     def set_persona(self, session_id, content):
@@ -181,6 +189,18 @@ class MemoryStore:
         msgs.append({"id": (msgs[-1]["id"] + 1) if msgs else 1,
                      "r": role, "c": content,
                      "ts": int(time.time()), "use": 0})
+        # 原文轮转：超上限时淘汰 use 最低的旧原文，保留最近与高活跃条目
+        if len(msgs) > RAW_MAX:
+            # 按 use 升序排序，use 最低的排在前面先淘汰
+            # 但保留最近 RAW_MAX // 2 条不淘汰
+            keep_recent = RAW_MAX // 2
+            old = msgs[:-keep_recent]
+            recent = msgs[-keep_recent:]
+            old.sort(key=lambda m: (m.get("use", 0), m["id"]))
+            keep = old[len(old) // 2:] + recent  # 淘汰一半最旧且最低活跃的
+            # 重新排序保持 id 递增
+            keep.sort(key=lambda m: m["id"])
+            msgs[:] = keep
         self._save("t_raw")
 
     def recent_text(self, session_id, limit=RECENT):
@@ -207,11 +227,14 @@ class MemoryStore:
         return start, last
 
     def _bump_use(self, session_id, raw_hits):
+        cur = self._current_turn(session_id)
         for h in raw_hits:
             h["use"] = h.get("use", 0) + 1
+            h["lr"] = cur
             for m in self.t_raw.get(session_id, []):
                 if m["id"] == h["id"]:
                     m["use"] = m.get("use", 0) + 1
+                    m["lr"] = cur
         self._save("t_raw")
 
     def _maybe_compress(self, session_id, raw_hits):
@@ -295,6 +318,14 @@ class MemoryStore:
             return
         if action == "update" and old_content:
             mem[:] = [m for m in mem if m["c"] != old_content]
+        # 语义去重：与已有条目余弦相似度超阈值则合并，不重复写入
+        vec_c = self.embed(content)
+        for m in mem:
+            if self.cos(vec_c, self.embed(m["c"])) >= MEM_DEDUP_THRESHOLD:
+                m["imp"] = max(m["imp"], importance)
+                self._ltp(m, cur)   # 语义命中也强化
+                self._save("t_comp")
+                return
         if any(m["c"] == content for m in mem):
             for m in mem:
                 if m["c"] == content:
@@ -327,11 +358,21 @@ class MemoryStore:
                 for _, s, k in scored[:top_k]]
 
     def _search_raw(self, session_id, terms, vec_q, top_k):
+        """原文兜底检索：关键词 + 向量 + 衰减权重。
+        旧原文权重低，自然不会压过活跃摘要，与压缩库评分体系一致。
+        相关性门槛：无关键词且向量不够近的原文直接过滤。"""
+        cur = self._current_turn(session_id)
+        msgs = self.t_raw.get(session_id, [])
         scored = []
-        for m in self.t_raw.get(session_id, []):
+        for m in msgs:
             kw = sum(1 for t in terms if t in m["c"].lower())
             cos = self.cos(vec_q, self.embed(m["c"]))
-            sc = kw * 2.0 + cos * 1.5
+            if kw == 0 and cos < COS_MIN:
+                continue
+            # 原文用 TAU_EPHEMERAL 衰减；未命中的用出生轮次，命中的用最后命中轮次
+            lr = m.get("lr", (m["id"] - 1) // 2)
+            w = self._decay(TAU_EPHEMERAL, m.get("use", 0), lr, cur)
+            sc = (kw * 2.0 + cos * 1.5) * w
             if sc > 0:
                 scored.append((sc, m))
         scored.sort(key=lambda x: x[0], reverse=True)
@@ -382,7 +423,9 @@ class MemoryStore:
             content = f"{f['p']} {f['l']} {f['c']}"
             kw = sum(1 for t in terms if t in content.lower())
             cos = self.cos(vec_q, self.embed(content))
-            sc = kw * 2.0 + cos * 1.5 + f.get("use", 1) + 3
+            if kw == 0 and cos < COS_MIN:
+                continue
+            sc = kw * 2.0 + cos * 1.5 + f.get("use", 1) * 0.5 + 3 * (kw > 0 or cos >= COS_MIN * 3)
             if sc > 0:
                 scored.append((sc, f))
         scored.sort(key=lambda x: x[0], reverse=True)
@@ -407,7 +450,9 @@ class MemoryStore:
             content = f"{img['d']} {img['t']}"
             kw = sum(1 for t in terms if t in content.lower())
             cos = self.cos(vec_q, self.embed(content))
-            sc = kw * 2.0 + cos * 1.5 + img.get("use", 1) + 3
+            if kw == 0 and cos < COS_MIN:
+                continue
+            sc = kw * 2.0 + cos * 1.5 + img.get("use", 1) * 0.5 + 3 * (kw > 0 or cos >= COS_MIN * 3)
             if sc > 0:
                 scored.append((sc, img))
         scored.sort(key=lambda x: x[0], reverse=True)
@@ -445,9 +490,25 @@ class MemoryStore:
     RECALL_HINTS = ["还记得", "记得吗", "之前", "上次", "说过",
                     "那个", "他", "她", "它"]
 
+    # 明显不需要回忆的快速排除词：日常寒暄、纯情绪、指令类
+    _NO_RECALL_PATTERNS = [
+        r"^(你好|嗨|哈喽|hi|hello|早|晚安|再见|拜拜|谢谢|感谢)",
+        r"^(好的|嗯|哦|啊|哦哦|嗯嗯|ok|okay)",
+        r"^(在吗|在么|在不在)",
+        r"^(继续|好的吧|知道了)",
+    ]
+
     def should_recall(self, user_message):
+        # 快速路径1：含显式回忆词，直接触发，不调 LLM
         if any(h in user_message for h in self.RECALL_HINTS):
             return True
+        # 快速路径2：明显不需要回忆的寒暄/短回复，直接跳过，不调 LLM
+        msg = user_message.strip()
+        if len(msg) <= 6:
+            for pat in self._NO_RECALL_PATTERNS:
+                if re.match(pat, msg, re.IGNORECASE):
+                    return False
+        # 慢路径：小模型判断（仅对不确定的中长消息调用）
         try:
             judge = self.call_llm(
                 JUDGE_PROMPT.format(user_message), EXTRACT_MODEL).strip()
@@ -491,8 +552,13 @@ class MemoryStore:
                                   + "\n".join(lines)))
         sums = self.t_comp.get(session_id, {}).get("sum", [])
         if sums:
+            # 按重要性+活跃度排序，高价值摘要优先进入上下文
+            sorted_sums = sorted(
+                sums,
+                key=lambda s: s.get("imp", 5) + s.get("k", 0) * 0.05,
+                reverse=True)
             parts.append(("var", "【过往摘要】\n"
-                          + "\n".join(s["c"] for s in sums)))
+                          + "\n".join(s["c"] for s in sorted_sums)))
         recent = self.recent_text(session_id)
         if recent:
             lines = [f"{m['r']}: {m['c']}" for m in recent]
@@ -501,24 +567,36 @@ class MemoryStore:
         return self._fit_budget(parts, token_budget)
 
     def _fit_budget(self, parts, budget):
-        """设定和检索命中永不裁，摘要和对话按预算裁剪。"""
+        """设定和检索命中永不裁，摘要按价值逐条截断，对话按预算裁剪。"""
         fixed = [t for k, t in parts if k == "fixed"]
         var = [t for k, t in parts if k == "var"]
         used = sum(self._est_tokens(t) for t in fixed)
         result = list(fixed)
+        # 摘要：逐条截断保留，不整段丢弃
         for text in var:
             if "【过往摘要】" in text:
-                if used + self._est_tokens(text) <= budget:
-                    result.append(text)
-                    used += self._est_tokens(text)
+                lines = text.split("\n")
+                kept = [lines[0]]  # 保留标题行
+                for line in lines[1:]:
+                    truncated = line[:SUMMARY_CHAR_CAP]
+                    est = self._est_tokens(truncated)
+                    if used + est <= budget:
+                        kept.append(truncated)
+                        used += est
+                    else:
+                        break
+                if len(kept) > 1:  # 至少保留了一条摘要
+                    result.append("\n".join(kept))
+        # 最近对话：逐行保留，超预算则从旧到新淘汰
         for text in var:
             if "【最近对话】" in text:
                 lines = text.split("\n")
                 kept = []
                 for line in lines:
-                    if used + self._est_tokens(line) <= budget:
+                    est = self._est_tokens(line)
+                    if used + est <= budget:
                         kept.append(line)
-                        used += self._est_tokens(line)
+                        used += est
                     else:
                         break
                 if kept:

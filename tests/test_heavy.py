@@ -33,7 +33,12 @@ def test_large_conversation():
     ctx = s.build_context("s1", "还记得去海边的约定吗", recall=True, token_budget=2000)
     t_context = time.time() - t2
 
-    assert len(s.t_raw["s1"]) == 1000, "原文应全量保留"
+    # 原文库有轮转上限，验证不超过上限且保留最近条目
+    assert len(s.t_raw["s1"]) <= 500, "原文库不应超过轮转上限"
+    assert len(s.t_raw["s1"]) >= 250, "原文库应保留足够条目（上限一半+近期）"
+    # 验证最后写入的消息 id 最大（轮转保留最近的）
+    ids = [m["id"] for m in s.t_raw["s1"]]
+    assert max(ids) == 1000, f"最后一条原文 id 应为 1000，实际 {max(ids)}"
     assert t_write < 30, f"写入 1000 条耗时 {t_write:.1f}s 过长"
     assert t_retrieve < 10, f"20 次检索耗时 {t_retrieve:.1f}s 过长"
     assert t_context < 5, f"上下文构建耗时 {t_context:.1f}s 过长"
