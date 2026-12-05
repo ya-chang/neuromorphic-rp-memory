@@ -50,8 +50,8 @@ def test_consolidate_promotion():
         {"c": "不够", "k": K_PROMOTE - 1, "tau": TAU_ACTIVE, "lr": 0},
         {"c": "已Core", "k": 5, "tau": TAU_CORE, "lr": 0},
     ], "mem": []}
-    # 写入足够原文使轮次达 REM_INTERVAL 倍数
-    for i in range(REM_INTERVAL * 2):
+    # 写入原文使轮次达 REM_INTERVAL 倍数（10轮，不触发梦境）
+    for i in range(REM_INTERVAL):
         s.add_text("s1", "user", f"第{i}轮")
         s.add_text("s1", "assistant", f"第{i}轮")
     s._consolidate("s1")
@@ -102,7 +102,7 @@ def test_embed_deterministic():
     v3 = s.embed("完全不同的内容")
     assert v1 == v2, "同文本向量应一致"
     assert v1 != v3, "不同文本向量应不同"
-    assert len(v1) == 128, "向量维度应为 128"
+    assert len(v1) == 256, "向量维度应为 256"
     print("[PASS] 本地向量确定性正确")
 
 

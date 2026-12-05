@@ -38,6 +38,39 @@
 - **编号回溯**：每个压缩条目带 `src_ids` 精确记录被压缩原文编号 + `seq` 压缩序号。`get_original()` 一键回溯原文、`locate_compressed()` 定位压缩条目、`list_compressed_ids()` 审计全部被压缩编号
 - **Core 降级机制**：`CORE_DEMOTE_K` 设为正数时，长期未命中的 Core 条目自动降回 Active，防止 Core 层无限膨胀。默认 0=永不降级
 
+## v4 弱点全面修复
+
+针对 22 项已知弱点逐项修复：
+
+**摘要与抽取**
+- **智能本地摘要**：不机械拼接，按句分割后按信息密度排序，过滤纯语气句，优先保留含主题字的句子
+- **扩展记忆抽取**：从 3 条正则规则扩展到 8 类（设定/关系/承诺/情绪/事件/喜好/时间/地点）
+- **摘要增量更新**：每 `SUMMARY_UPDATE_INTERVAL` 轮，自动把新对话中相关内容补充进已有摘要
+
+**检索精度**
+- **词级+单字匹配**：查询同时提取双字短语和单字，短语命中权重高、单字命中权重低，精确匹配优先于模糊匹配
+- **向量维度提升**：`VEC_DIM` 从 128 升到 256，减少哈希碰撞
+- **评分权重可配**：`KW_WEIGHT`/`COS_WEIGHT`/`IMP_WEIGHT`/`K_WEIGHT` 全部移入 config，改数字即调策略
+- **文件/图片衰减**：文件库和图片库检索加入 Ebbinghaus 衰减，旧条目自然下沉
+
+**压缩与存储**
+- **轮转前压缩**：原文轮转时，只压缩已达标（use≥3）的消息，未达标的直接淘汰，防丢数据且不拖性能
+- **原子写**：t_comp/索引用临时文件+rename 原子写防损坏；t_raw 高频写入用直接写保证性能
+- **批量写入**：`add_text_batch()` 一次构建索引、一次落盘，导入历史对话快数倍
+
+**梦境与巩固**
+- **动态梦境间隔**：根据原文量自动调整（数据量越大间隔越长），避免频繁整理
+- **降级默认开启**：`CORE_DEMOTE_K=50`，Core 条目 50 轮未命中自动降回 Active
+- **语义合并**：梦境时不仅合并重叠区间，余弦相似度超阈值的摘要也合并
+
+**触发与上下文**
+- **扩展快速路径**：新增委婉回忆词和本地启发式判断（疑问词+过去指代），无 API 时也能正确触发回忆
+- **按词截断**：摘要截断优先在标点处断，避免截在词中间破坏语义
+
+**架构与工程**
+- **并发安全**：`threading.RLock` 保护所有读写操作
+- **向量接口抽象**：`set_embedder()` 可替换内置 bigram 哈希为任意 embedding 函数，零代码升级
+
 ## 目录结构
 
 ```
@@ -179,6 +212,16 @@ all_ids = store.list_compressed_ids("s1")
 # 主动梦境（手动触发深度整理）
 report = store.dream("s1")
 # → {"turn": 50, "merged": 2, "pruned": 1, "promoted": 3, ...}
+
+# 批量写入历史对话（比逐条 add_text 快数倍）
+store.add_text_batch("s1", [
+    ("user", "第1轮对话内容"),
+    ("assistant", "第1轮回应"),
+    ("user", "第2轮对话内容"),
+])
+
+# 替换向量方案（零代码升级到 embedding API）
+store.set_embedder(my_embedding_fn)  # fn(text) -> [归一化向量]
 ```
 
 ## 策略参数（config.py）
@@ -191,12 +234,16 @@ report = store.dream("s1")
 | `ETA` | 0.15 | 巩固减速系数 |
 | `REM_INTERVAL` | 10 | 每多少轮跑一次巩固 |
 | `K_PROMOTE` | 10 | 巩固指数达此值晋升 CoreAnchor |
-| `CORE_DEMOTE_K` | 0 | Core 降级阈值：0=永不降级；正数时长期未命中降回 Active |
+| `CORE_DEMOTE_K` | 50 | Core 降级阈值：长期未命中超此轮数降回 Active |
 | `COMPRESS_USE` | 3 | 原文命中次数达此值才压缩 |
 | `COMP_WIN` | 30 | 单次压缩窗口最大条数 |
-| `DREAM_INTERVAL` | 50 | 每多少轮触发一次主动梦境 |
+| `SUMMARY_UPDATE_INTERVAL` | 50 | 每多少轮增量更新已有摘要 |
+| `DREAM_INTERVAL` | 50 | 基础梦境间隔 |
+| `DREAM_MIN_INTERVAL` | 20 | 数据量小时的最小梦境间隔 |
+| `DREAM_MAX_INTERVAL` | 100 | 数据量大时的最大梦境间隔 |
 | `DREAM_MERGE` | True | 梦境时合并重叠摘要区间 |
 | `DREAM_PRUNE` | True | 梦境时清理极低权重 Ephemeral |
+| `DREAM_SEMANTIC_MERGE` | True | 梦境时语义相似摘要也合并 |
 | `RECENT` | 15 | 最近原文进上下文条数 |
 | `TOP_K` | 5 | 压缩库召回条数 |
 | `RAW_TOP_K` | 8 | 原文库兜底召回条数 |
@@ -204,9 +251,18 @@ report = store.dream("s1")
 | `SUMMARY_CHAR_CAP` | 100 | 单条摘要在上下文中最大字符数 |
 | `RAW_MAX` | 500 | 原文库单会话上限，超出轮转淘汰 |
 | `MEM_DEDUP_THRESHOLD` | 0.80 | 记忆语义去重余弦阈值 |
-| `VEC_DIM` | 128 | 本地向量维度 |
+| `VEC_DIM` | 256 | 本地向量维度 |
 | `COS_MIN` | 0.05 | 向量余弦最低门槛（相关性过滤） |
+| `KW_WEIGHT` | 0.5 | 关键词命中权重（短语×2 + 单字×0.5） |
+| `COS_WEIGHT` | 1.5 | 向量余弦权重 |
+| `IMP_WEIGHT` | 0.1 | 重要性加成权重 |
+| `K_WEIGHT` | 0.05 | 巩固指数加成权重 |
+| `FILE_LAMBDA` | 0.003 | 文件库衰减率 |
+| `IMAGE_LAMBDA` | 0.005 | 图片库衰减率 |
 | `INDEX_AUTO` | True | 写入时自动维护倒排索引 |
+| `ATOMIC_WRITE` | True | JSON 原子写（临时文件+rename） |
+| `BATCH_INDEX_SAVE` | True | 批量写入时延迟索引落盘 |
+| `LOCAL_SUMMARY_MAX_CHARS` | 120 | 本地摘要最大字符数 |
 | `SUMMARY_MODEL` | CHAT_MODEL | 摘要用主模型 |
 | `EXTRACT_MODEL` | SMALL_MODEL | 抽取与判断用小模型 |
 

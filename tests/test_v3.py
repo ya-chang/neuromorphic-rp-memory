@@ -221,8 +221,8 @@ def test_core_demotion():
          "ts": 0, "w": 1.0, "k": 10, "tau": TAU_CORE,
          "lr": 0, "imp": 5, "lu": 0, "state": "done"},
     ], "mem": []}
-    # 写入足够多轮次，使 cur - lr > CORE_DEMOTE_K
-    for i in range(REM_INTERVAL * 3):
+    # 写入足够多轮次，使 cur - lr > CORE_DEMOTE_K（lr=0，需 cur > 50）
+    for i in range(CORE_DEMOTE_K + 10):
         s.add_text("s1", "user", f"第{i}轮")
         s.add_text("s1", "assistant", f"回应{i}")
     s._consolidate("s1")

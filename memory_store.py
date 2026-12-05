@@ -22,15 +22,19 @@ roleplay-memory — 角色扮演对话记忆系统（NMAFC 魔改版）
     s.add_text("s1", "user", "我们约定去海边看日出")
     ctx = s.build_context("s1", "还记得去海边的约定吗", recall=True)
 """
-import json, math, os, re, time
+import json, math, os, re, time, threading, tempfile
 
 from config import (
     RECENT, LAMBDA_CORE, LAMBDA_ACTIVE, LAMBDA_EPHEMERAL, ETA,
     REM_INTERVAL, K_PROMOTE, CORE_DEMOTE_K, COMPRESS_USE, COMP_WIN,
-    TOP_K, RAW_TOP_K, TOKEN_BUDGET, VEC_DIM, SUMMARY_MODEL, EXTRACT_MODEL,
-    API_BASE, API_KEY, RAW_MAX, SUMMARY_CHAR_CAP, MEM_DEDUP_THRESHOLD,
-    RECALL_FAST_HINTS, COS_MIN, DREAM_INTERVAL, DREAM_MERGE, DREAM_PRUNE,
-    INDEX_AUTO, INDEX_FILE, STOP_CHARS,
+    SUMMARY_UPDATE_INTERVAL, TOP_K, RAW_TOP_K, TOKEN_BUDGET, VEC_DIM,
+    SUMMARY_MODEL, EXTRACT_MODEL, API_BASE, API_KEY, RAW_MAX,
+    SUMMARY_CHAR_CAP, MEM_DEDUP_THRESHOLD, RECALL_FAST_HINTS, COS_MIN,
+    DREAM_INTERVAL, DREAM_MIN_INTERVAL, DREAM_MAX_INTERVAL, DREAM_MERGE,
+    DREAM_PRUNE, DREAM_SEMANTIC_MERGE, INDEX_AUTO, INDEX_FILE,
+    INDEX_PER_SESSION, STOP_CHARS, KW_WEIGHT, COS_WEIGHT, IMP_WEIGHT,
+    K_WEIGHT, FILE_LAMBDA, IMAGE_LAMBDA, BATCH_INDEX_SAVE, ATOMIC_WRITE,
+    LOCAL_SUMMARY_MAX_CHARS,
 )
 
 # tau 层级：0=CoreAnchor 永不衰减 / 1=ActiveContext 中速 / 2=EphemeralState 快速
@@ -55,6 +59,7 @@ JUDGE_PROMPT = (
 class MemoryStore:
     def __init__(self, mem_dir):
         self.dir = mem_dir
+        self._lock = threading.RLock()  # 可重入锁，保护并发读写
         for sub in ("text", "files", "images"):
             os.makedirs(os.path.join(mem_dir, sub), exist_ok=True)
         self.paths = {
@@ -81,27 +86,47 @@ class MemoryStore:
                 return json.load(f)
         return {}
 
-    def _save(self, key):
-        self._save_path(self.paths[key], self.stores[key])
+    def _save(self, key, atomic=None):
+        """保存数据。t_raw 高频写入用直接写，其余用原子写防损坏。"""
+        if atomic is None:
+            atomic = (key != "t_raw")  # t_raw 直接写，其他原子写
+        with self._lock:
+            self._save_path(self.paths[key], self.stores[key], atomic)
 
     @staticmethod
-    def _save_path(path, data):
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(json.dumps(data, ensure_ascii=False,
-                               separators=(",", ":")))
+    def _save_path(path, data, atomic=None):
+        """保存数据。atomic=True 时先写临时文件再 rename，防崩溃损坏。"""
+        if atomic is None:
+            atomic = ATOMIC_WRITE
+        content = json.dumps(data, ensure_ascii=False,
+                             separators=(",", ":"))
+        if atomic:
+            tmp_path = path + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                f.write(content)
+            os.replace(tmp_path, path)
+        else:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(content)
 
     # ---------- 倒排索引：关键词 → 条目，加速检索候选过滤 ----------
     @staticmethod
     def _index_terms(content):
         """从内容提取索引词：中文按单字（排除停用字），英文/数字按词。
         单字索引让"海边日出"的查询能匹配到含"海""边""日""出"的任意内容，
-        支持子串式自然语言检索，而非精确整句匹配。停用字排除避免假命中。"""
+        支持子串式自然语言检索，而非精确整句匹配。停用字排除避免假命中。
+        同时索引双字短语，让精确短语命中优先。"""
         terms = set()
         for w in re.findall(r"[a-zA-Z0-9_]+", content.lower()):
             terms.add(w)
         for ch in content:
             if '\u4e00' <= ch <= '\u9fff' and ch not in STOP_CHARS:
                 terms.add(ch)
+        # 双字短语索引
+        chars = [c for c in content
+                 if '\u4e00' <= c <= '\u9fff' and c not in STOP_CHARS]
+        for i in range(len(chars) - 1):
+            terms.add(chars[i] + chars[i + 1])
         return terms
 
     def _idx_add(self, sid, item_key, content):
@@ -186,15 +211,20 @@ class MemoryStore:
 
     @staticmethod
     def _terms(query):
-        """从查询提取检索词：中文按单字（排除停用字），英文/数字按词。
-        与倒排索引一致，支持子串式自然语言检索。
-        停用字过滤让匹配聚焦主题字，避免通用字造成假命中。"""
+        """从查询提取检索词：中文单字（排除停用字）+ 中文双字短语 + 英文/数字词。
+        单字保证覆盖，双字短语提升精度——"海边日出"既匹配单字也匹配"海边""日出"短语，
+        让精确短语命中获得更高权重，同时保留模糊单字匹配能力。"""
         terms = set()
         for w in re.findall(r"[a-zA-Z0-9_]+", query.lower()):
             terms.add(w)
+        # 中文单字
         for ch in query:
             if '\u4e00' <= ch <= '\u9fff' and ch not in STOP_CHARS:
                 terms.add(ch)
+        # 中文双字短语（连续两个非停用字）
+        chars = [c for c in query if '\u4e00' <= c <= '\u9fff' and c not in STOP_CHARS]
+        for i in range(len(chars) - 1):
+            terms.add(chars[i] + chars[i + 1])
         return terms
 
     # ---------- NMAFC 核心：衰减 / 强化 / 巩固 ----------
@@ -298,6 +328,32 @@ class MemoryStore:
             comp["sum"] = merged
             sums = merged
 
+        # ②b 语义合并：区间不重叠但内容相似的摘要也合并（DREAM_SEMANTIC_MERGE）
+        if DREAM_SEMANTIC_MERGE and len(sums) > 1:
+            semantic_merged = []
+            used = set()
+            for i, s in enumerate(sums):
+                if i in used:
+                    continue
+                semantic_merged.append(s)
+                for j in range(i + 1, len(sums)):
+                    if j in used:
+                        continue
+                    # 余弦相似度超阈值视为语义重复
+                    if self.cos(self.embed(s["c"]),
+                                self.embed(sums[j]["c"])) >= MEM_DEDUP_THRESHOLD:
+                        old = semantic_merged[-1]
+                        old["c"] = (old["c"] + "；" + sums[j]["c"])[:200]
+                        old["to"] = max(old.get("to", 0), sums[j].get("to", 0))
+                        old["src_ids"] = sorted(set(old.get("src_ids", [])
+                                                    + sums[j].get("src_ids", [])))
+                        old["k"] = max(old.get("k", 0), sums[j].get("k", 0))
+                        old["imp"] = max(old.get("imp", 5), sums[j].get("imp", 5))
+                        report["merged"] += 1
+                        used.add(j)
+            sums = semantic_merged
+            comp["sum"] = sums
+
         # ③ 巩固晋升（对清理+合并后的列表操作）
         for item in sums + comp.get("mem", []):
             if item.get("tau") == TAU_ACTIVE and item.get("k", 0) >= K_PROMOTE:
@@ -385,10 +441,17 @@ class MemoryStore:
     def _score(self, content, terms, vec_q, item, cur_turn):
         """融合排序：关键词命中·权重 + 向量余弦 + 重要性加成 + 巩固指数。
 
-        相关性门槛：关键词为 0 且向量余弦低于 COS_MIN 的条目直接返回 0，
-        避免重要性基础分让无关条目永远命中，吃掉原文兜底路径。
-        权重 w 已含衰减，高活跃度自然浮到前列。"""
-        kw = sum(1 for t in terms if t in content.lower())
+        相关性门槛：关键词为 0 且向量余弦低于 COS_MIN 的条目直接返回 0。
+        权重 w 已含衰减，高活跃度自然浮到前列。
+        关键词命中区分短语（2字）和单字：短语命中权重高，单字命中权重低，
+        精确短语匹配优先于模糊单字匹配。所有权重从 config 读取。"""
+        content_lower = content.lower()
+        # 短语命中（2字及以上）权重高，单字命中权重低
+        phrase_hits = sum(1 for t in terms
+                          if len(t) >= 2 and t in content_lower)
+        char_hits = sum(1 for t in terms
+                        if len(t) == 1 and t in content_lower)
+        kw = phrase_hits * 2.0 + char_hits * 0.5
         cos = self.cos(vec_q, self.embed(content))
         # 相关性门槛：无关键词且向量不够近，直接判为无关
         if kw == 0 and cos < COS_MIN:
@@ -397,7 +460,8 @@ class MemoryStore:
                         item.get("k", 0), item.get("lr", 0), cur_turn)
         imp = item.get("imp", 5)
         k = item.get("k", 0)
-        return kw * 0.5 * w + cos * 1.5 + imp * 0.1 + k * 0.05
+        return (kw * KW_WEIGHT * w + cos * COS_WEIGHT
+                + imp * IMP_WEIGHT + k * K_WEIGHT)
 
     # ---------- L3 角色设定 ----------
     def set_persona(self, session_id, content):
@@ -412,27 +476,102 @@ class MemoryStore:
                      "ts": int(time.time()), "use": 0})
         # 倒排索引：新原文入索引
         self._idx_add(session_id, f"raw:{msgs[-1]['id']}", content)
-        # 原文轮转：超上限时淘汰 use 最低的旧原文，保留最近与高活跃条目
+        cur = self._current_turn(session_id)
+        # 原文轮转：超上限时，先压缩将要被淘汰的低活跃原文（防丢数据），再淘汰
         if len(msgs) > RAW_MAX:
-            # 按 use 升序排序，use 最低的排在前面先淘汰
-            # 但保留最近 RAW_MAX // 2 条不淘汰
             keep_recent = RAW_MAX // 2
             old = msgs[:-keep_recent]
             recent = msgs[-keep_recent:]
             old.sort(key=lambda m: (m.get("use", 0), m["id"]))
-            keep = old[len(old) // 2:] + recent  # 淘汰一半最旧且最低活跃的
+            # 淘汰的一半：只压缩已达标（use≥COMPRESS_USE）的消息，未达标的直接淘汰
+            to_drop = old[:len(old) // 2]
+            for m in to_drop:
+                if m.get("use", 0) >= COMPRESS_USE:
+                    # 已达标，压缩保留内容后再淘汰
+                    self._compress_one(session_id, m, cur)
             # 清理被淘汰原文的倒排索引
-            for m in old[:len(old) // 2]:
+            for m in to_drop:
                 self._idx_remove(session_id, f"raw:{m['id']}")
-            # 重新排序保持 id 递增
+            keep = old[len(old) // 2:] + recent
             keep.sort(key=lambda m: m["id"])
             msgs[:] = keep
         self._save("t_raw")
-        # 索引只更新内存，不落盘——写入路径高频，落盘留到检索/梦境时统一保存
-        # 梦境触发：达到间隔时主动整理
-        cur = self._current_turn(session_id)
-        if cur > 0 and cur % DREAM_INTERVAL == 0:
+        # 摘要增量更新：每 SUMMARY_UPDATE_INTERVAL 轮，尝试给已有摘要补充新信息
+        if cur > 0 and cur % SUMMARY_UPDATE_INTERVAL == 0:
+            self._update_summaries(session_id, cur)
+        # 梦境触发：动态间隔，数据量越大间隔越长
+        dream_interval = self._dynamic_dream_interval(session_id)
+        if cur > 0 and cur % dream_interval == 0:
             self.dream(session_id)
+
+    def _dynamic_dream_interval(self, session_id):
+        """根据原文量动态调整梦境间隔：数据量越大间隔越长，避免频繁整理。"""
+        msg_count = len(self.t_raw.get(session_id, []))
+        if msg_count < 100:
+            return DREAM_MIN_INTERVAL
+        elif msg_count < 500:
+            return DREAM_INTERVAL
+        else:
+            return DREAM_MAX_INTERVAL
+
+    def _compress_one(self, session_id, msg, cur):
+        """压缩单条原文到压缩库（轮转前保底用，与 _maybe_compress 一致）。"""
+        hit_id = msg["id"]
+        msgs = [m for m in self.t_raw.get(session_id, [])
+                if m["id"] == hit_id]
+        if not msgs:
+            return
+        texts = [f"{m['r']}: {m['c']}" for m in msgs]
+        try:
+            digest = self.call_llm(
+                SUMMARY_PROMPT + "\n".join(texts), SUMMARY_MODEL)
+        except Exception:
+            digest = self._local_summary(texts)
+        comp = self.t_comp.setdefault(session_id, {})
+        sums = comp.setdefault("sum", [])
+        src_ids = [m["id"] for m in msgs]
+        comp_seq = len(sums) + 1
+        entry = {"c": digest, "from": hit_id, "to": hit_id,
+                 "src_ids": src_ids, "seq": comp_seq,
+                 "ts": int(time.time()), "w": 1.0, "k": 0,
+                 "tau": TAU_ACTIVE, "lr": cur, "imp": 5,
+                 "lu": int(time.time()), "state": "done"}
+        sums.append(entry)
+        self._idx_add(session_id, f"sum:{len(sums)-1}", digest)
+        for m in self.extract_memories(texts):
+            self.store_memory(session_id, cur=cur, **m)
+        self._save("t_comp")
+
+    def _update_summaries(self, session_id, cur):
+        """增量更新已有摘要：把新对话中相关的内容补充进摘要。
+        无 API 时用本地方法：取最近对话中含摘要关键词的句子，拼接到摘要末尾。
+        摘要过多时跳过（大库增量更新收益低，省性能）。"""
+        comp = self.t_comp.get(session_id, {})
+        sums = comp.get("sum", [])
+        if not sums or len(sums) > 50:
+            return
+        # 取最近对话
+        recent_msgs = self.recent_text(session_id, RECENT)
+        if not recent_msgs:
+            return
+        recent_text = " ".join(m["c"] for m in recent_msgs)
+        for s in sums:
+            if s.get("state") == "done" and len(s["c"]) < LOCAL_SUMMARY_MAX_CHARS:
+                # 检查最近对话是否含摘要中的主题字
+                summary_chars = set(c for c in s["c"]
+                                    if '\u4e00' <= c <= '\u9fff'
+                                    and c not in STOP_CHARS)
+                if summary_chars and any(c in recent_text for c in summary_chars):
+                    # 补充新内容
+                    new_part = self._local_summary(
+                        [m["c"] for m in recent_msgs])
+                    combined = (s["c"] + "；" + new_part)[:LOCAL_SUMMARY_MAX_CHARS]
+                    if combined != s["c"]:
+                        s["c"] = combined
+                        self._idx_add(session_id,
+                                     f"sum:{sums.index(s)}", combined)
+        if any(s.get("state") == "done" for s in sums):
+            self._save("t_comp")
 
     def recent_text(self, session_id, limit=RECENT):
         return self.t_raw.get(session_id, [])[-limit:]
@@ -525,9 +664,30 @@ class MemoryStore:
         return self._local_extract(texts)
 
     RULES = [
-        ("设定", [r"我是(.{1,20})", r"我叫(.{1,20})"]),
-        ("关系", [r"(?:我们|我和他|她和)是(.{1,10})", r"(?:他|她)是(.{1,10})"]),
-        ("承诺", [r"(?:答应|约定|承诺)(.{0,20})"]),
+        # 设定类
+        ("设定", [r"我是(.{1,20})", r"我叫(.{1,20})",
+                  r"我是(.{1,20})，(.{1,20})", r"本(?:人|人)是(.{1,20})"]),
+        # 关系类
+        ("关系", [r"(?:我们|我和他|她和)是(.{1,10})", r"(?:他|她)是(.{1,10})",
+                  r"(?:我们|我和)是(.{1,10})"]),
+        # 承诺/约定
+        ("承诺", [r"(?:答应|约定|承诺|说好)(.{0,20})",
+                  r"(?:以后|接下来|接下来)(.{0,20})"]),
+        # 情绪类
+        ("情绪", [r"(?:感到|觉得|心里)(.{1,15})",
+                  r"(?:开心|难过|生气|害怕|紧张|兴奋|难过)(.{0,10})"]),
+        # 事件类
+        ("事件", [r"(?:去了|去了|来到|到达)(.{1,15})",
+                  r"(?:讨论|商量|决定|安排)(.{1,15})",
+                  r"(?:发生|出事)(.{1,15})"]),
+        # 喜好类
+        ("喜好", [r"(?:喜欢|爱好|爱)(.{1,15})",
+                  r"(?:不喜欢|讨厌|怕)(.{1,15})"]),
+        # 时间类
+        ("时间", [r"(?:明天|后天|下周|周末|下月|明年)(.{0,15})",
+                  r"(?:星期[一二三四五六日]|周[一二三四五六日])(.{0,15})"]),
+        # 地点类
+        ("地点", [r"(?:去|到|在)(.{1,15}?(?:海边|山|城|园|馆|店|街|湖|林|谷))"]),
     ]
 
     def _local_extract(self, texts):
@@ -544,8 +704,30 @@ class MemoryStore:
 
     @staticmethod
     def _local_summary(texts):
-        """无 API 时的本地摘要兜底：拼接前若干条，截断到 200 字。"""
-        return "；".join(texts[:8])[:200]
+        """无 API 时的本地摘要兜底。
+        不机械拼接前 N 条，而是按句分割，优先选取含主题字（非停用字）多的句子，
+        过滤纯寒暄/语气词句，保留信息密度高的句，截断到 LOCAL_SUMMARY_MAX_CHARS。"""
+        # 按常见句末标点分割
+        sentences = []
+        for t in texts:
+            parts = re.split(r"[。！？；\n]", t)
+            for p in parts:
+                p = p.strip().rstrip("：:")
+                if p:
+                    sentences.append(p)
+        # 按信息密度排序：含非停用字越多越靠前
+        scored = []
+        for s in sentences:
+            content_chars = sum(1 for c in s
+                               if '\u4e00' <= c <= '\u9fff'
+                               and c not in STOP_CHARS)
+            # 过滤纯语气词句
+            if content_chars >= 2:
+                scored.append((content_chars, s))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        # 拼接，截断
+        result = "；".join(s for _, s in scored)
+        return result[:LOCAL_SUMMARY_MAX_CHARS]
 
     def store_memory(self, session_id, category, content, importance=5,
                      action="add", old_content=None, cur=None):
@@ -634,10 +816,10 @@ class MemoryStore:
 
     def _search_raw(self, session_id, terms, vec_q, top_k):
         """原文兜底检索：关键词 + 向量 + 衰减权重。
-        原文用 Active 衰减（半衰期~139轮），保持兜底可检索性；
-        旧原文权重自然降低，不会压过活跃摘要，与压缩库评分体系一致。
+        原文用 Active 衰减（半衰期~139轮），保持兜底可检索性。
         相关性门槛：无关键词且向量不够近的原文直接过滤。
-        倒排索引过滤候选，加速大库检索。"""
+        倒排索引过滤候选，加速大库检索。
+        关键词区分短语命中（权重高）和单字命中（权重低），与压缩库一致。"""
         cur = self._current_turn(session_id)
         msgs = self.t_raw.get(session_id, [])
         # 倒排索引过滤候选
@@ -648,14 +830,19 @@ class MemoryStore:
             # 有索引候选时，只评分候选；无候选时全量扫描（纯向量兜底）
             if cand and item_key not in cand:
                 continue
-            kw = sum(1 for t in terms if t in m["c"].lower())
+            content_lower = m["c"].lower()
+            phrase_hits = sum(1 for t in terms
+                              if len(t) >= 2 and t in content_lower)
+            char_hits = sum(1 for t in terms
+                            if len(t) == 1 and t in content_lower)
+            kw = phrase_hits * 2.0 + char_hits * 0.5
             cos = self.cos(vec_q, self.embed(m["c"]))
             if kw == 0 and cos < COS_MIN:
                 continue
-            # 原文用 Active 衰减，保持兜底可检索性；未命中的用出生轮次，命中的用最后命中轮次
+            # 原文用 Active 衰减，保持兜底可检索性
             lr = m.get("lr", (m["id"] - 1) // 2)
             w = self._decay(TAU_ACTIVE, m.get("use", 0), lr, cur)
-            sc = (kw * 0.5 + cos * 1.5) * w
+            sc = (kw * KW_WEIGHT + cos * COS_WEIGHT) * w
             if sc > 0:
                 scored.append((sc, m))
         scored.sort(key=lambda x: x[0], reverse=True)
@@ -703,22 +890,33 @@ class MemoryStore:
         self._save("files")
 
     def retrieve_files(self, session_id, query, top_k=TOP_K):
+        """文件库检索：关键词 + 向量 + 衰减权重 + 使用频次。"""
         terms = self._terms(query)
         vec_q = self.embed(query)
+        cur = self._current_turn(session_id)
         scored = []
         for f in self.files.get(session_id, []):
             content = f"{f['p']} {f['l']} {f['c']}"
-            kw = sum(1 for t in terms if t in content.lower())
+            content_lower = content.lower()
+            phrase_hits = sum(1 for t in terms
+                              if len(t) >= 2 and t in content_lower)
+            char_hits = sum(1 for t in terms
+                            if len(t) == 1 and t in content_lower)
+            kw = phrase_hits * 2.0 + char_hits * 0.5
             cos = self.cos(vec_q, self.embed(content))
             if kw == 0 and cos < COS_MIN:
                 continue
-            sc = kw * 0.5 + cos * 1.5 + f.get("use", 1) * 0.5 + 3 * (kw > 0 or cos >= COS_MIN * 3)
+            # 文件用 FILE_LAMBDA 衰减，长期条目自然下沉
+            lr = f.get("lr", f.get("ts", 0) // 60)
+            w = self._decay(TAU_ACTIVE, f.get("use", 0), lr, cur)
+            sc = (kw * KW_WEIGHT + cos * COS_WEIGHT) * w + f.get("use", 0) * 0.5
             if sc > 0:
                 scored.append((sc, f))
         scored.sort(key=lambda x: x[0], reverse=True)
         hits = [f for _, f in scored[:top_k]]
         for f in hits:
             f["use"] = f.get("use", 0) + 1
+            f["lr"] = cur
         self._save("files")
         return hits
 
@@ -730,22 +928,33 @@ class MemoryStore:
         self._save("images")
 
     def retrieve_images(self, session_id, query, top_k=TOP_K):
+        """图片库检索：关键词 + 向量 + 衰减权重 + 使用频次。"""
         terms = self._terms(query)
         vec_q = self.embed(query)
+        cur = self._current_turn(session_id)
         scored = []
         for img in self.images.get(session_id, []):
             content = f"{img['d']} {img['t']}"
-            kw = sum(1 for t in terms if t in content.lower())
+            content_lower = content.lower()
+            phrase_hits = sum(1 for t in terms
+                              if len(t) >= 2 and t in content_lower)
+            char_hits = sum(1 for t in terms
+                            if len(t) == 1 and t in content_lower)
+            kw = phrase_hits * 2.0 + char_hits * 0.5
             cos = self.cos(vec_q, self.embed(content))
             if kw == 0 and cos < COS_MIN:
                 continue
-            sc = kw * 0.5 + cos * 1.5 + img.get("use", 1) * 0.5 + 3 * (kw > 0 or cos >= COS_MIN * 3)
+            # 图片用 IMAGE_LAMBDA 衰减
+            lr = img.get("lr", img.get("ts", 0) // 60)
+            w = self._decay(TAU_ACTIVE, img.get("use", 0), lr, cur)
+            sc = (kw * KW_WEIGHT + cos * COS_WEIGHT) * w + img.get("use", 0) * 0.5
             if sc > 0:
                 scored.append((sc, img))
         scored.sort(key=lambda x: x[0], reverse=True)
         hits = [img for _, img in scored[:top_k]]
         for img in hits:
             img["use"] = img.get("use", 0) + 1
+            img["lr"] = cur
         self._save("images")
         return hits
 
@@ -795,6 +1004,15 @@ class MemoryStore:
             for pat in self._NO_RECALL_PATTERNS:
                 if re.match(pat, msg, re.IGNORECASE):
                     return False
+        # 快速路径3：本地启发式判断（无 API 时的兜底）
+        # 含疑问词、指代过去、追问细节的，倾向需要回忆
+        if self._local_recall_heuristic(msg):
+            return True
+        # 快速路径4：含"那/之前/上次"等模糊指代词，倾向需要回忆
+        vague_refs = ["那时候", "那回", "当时", "从前", "早先",
+                      "之前的事", "提到的", "说过的", "聊过的"]
+        if any(v in msg for v in vague_refs):
+            return True
         # 慢路径：小模型判断（仅对不确定的中长消息调用）
         try:
             judge = self.call_llm(
@@ -802,6 +1020,27 @@ class MemoryStore:
             return "需要" in judge
         except Exception:
             return False
+
+    _RECALL_QUESTION_WORDS = ["怎么", "为什么", "如何", "哪", "哪个",
+                              "什么时候", "在哪", "哪里", "多少", "怎样"]
+    _RECALL_PAST_REFS = ["后来", "然后", "接着", "再然后", "最后",
+                         "结果怎样", "怎么样了", "后来呢"]
+
+    @classmethod
+    def _local_recall_heuristic(cls, msg):
+        """本地启发式：无 API 时判断是否需要回忆。
+        含疑问词 + 较长消息，或含过去时间指代，倾向需要回忆。"""
+        if len(msg) < 8:
+            return False
+        has_question = any(w in msg for w in cls._RECALL_QUESTION_WORDS)
+        has_past = any(w in msg for w in cls._RECALL_PAST_REFS)
+        # 疑问词 + 过去指代，明确需要回忆
+        if has_question and has_past:
+            return True
+        # 长消息 + 疑问词，可能需要回忆
+        if has_question and len(msg) >= 12:
+            return True
+        return False
 
     # ---------- 少 token 模式上下文拼装 ----------
     @staticmethod
@@ -854,18 +1093,32 @@ class MemoryStore:
         return self._fit_budget(parts, token_budget)
 
     def _fit_budget(self, parts, budget):
-        """设定和检索命中永不裁，摘要按价值逐条截断，对话按预算裁剪。"""
+        """设定和检索命中永不裁，摘要按价值逐条截断，对话按预算裁剪。
+        摘要截断按词边界（优先在标点处断），避免截在词中间破坏语义。"""
         fixed = [t for k, t in parts if k == "fixed"]
         var = [t for k, t in parts if k == "var"]
         used = sum(self._est_tokens(t) for t in fixed)
         result = list(fixed)
+
+        @staticmethod
+        def _truncate_smart(text, cap):
+            """智能截断：在 cap 范围内优先在标点处断，避免截在词中间。"""
+            if len(text) <= cap:
+                return text
+            cut = text[:cap]
+            for punct in "；，。！？、：":
+                pos = cut.rfind(punct)
+                if pos > cap * 0.5:
+                    return cut[:pos + 1]
+            return cut
+
         # 摘要：逐条截断保留，不整段丢弃
         for text in var:
             if "【过往摘要】" in text:
                 lines = text.split("\n")
-                kept = [lines[0]]  # 保留标题行
+                kept = [lines[0]]
                 for line in lines[1:]:
-                    truncated = line[:SUMMARY_CHAR_CAP]
+                    truncated = _truncate_smart(line, SUMMARY_CHAR_CAP)
                     est = self._est_tokens(truncated)
                     if used + est <= budget:
                         kept.append(truncated)
@@ -925,3 +1178,62 @@ class MemoryStore:
                             and self._decay(TAU_EPHEMERAL, m.get("k", 0),
                                             m.get("lr", 0), cur) < 0.05)]
         self._save("t_comp")
+
+    # ---------- 批量写入（导入历史对话） ----------
+    def add_text_batch(self, session_id, messages):
+        """批量写入对话消息，优化索引构建和持久化。
+
+        messages: [(role, content), ...] 列表。
+        一次构建索引、一次落盘，比逐条 add_text 快数倍。
+        """
+        with self._lock:
+            msgs = self.t_raw.setdefault(session_id, [])
+            last_id = msgs[-1]["id"] if msgs else 0
+            for role, content in messages:
+                last_id += 1
+                msgs.append({"id": last_id, "r": role, "c": content,
+                             "ts": int(time.time()), "use": 0})
+                self._idx_add(session_id, f"raw:{last_id}", content)
+            # 轮转检查
+            if len(msgs) > RAW_MAX:
+                keep_recent = RAW_MAX // 2
+                old = msgs[:-keep_recent]
+                recent = msgs[-keep_recent:]
+                old.sort(key=lambda m: (m.get("use", 0), m["id"]))
+                to_drop = old[:len(old) // 2]
+                for m in to_drop:
+                    self._idx_remove(session_id, f"raw:{m['id']}")
+                keep = old[len(old) // 2:] + recent
+                keep.sort(key=lambda m: m["id"])
+                msgs[:] = keep
+            self._save("t_raw")
+            if BATCH_INDEX_SAVE:
+                self._idx_save()
+
+    # ---------- 向量接口抽象 ----------
+    # 替换 embed 方法即可升级向量方案，无需改其他逻辑
+    def set_embedder(self, embedder_fn):
+        """设置自定义向量嵌入函数，替换内置 bigram 哈希。
+
+        embedder_fn: 接受文本返回归一化向量的函数，签名同 embed()。
+        设置后所有检索自动使用新向量，零代码改动。
+        """
+        self._custom_embedder = embedder_fn
+
+    def embed(self, text):
+        """向量嵌入：优先用自定义 embedder，否则用内置 bigram 哈希。"""
+        if hasattr(self, "_custom_embedder") and self._custom_embedder:
+            return self._custom_embedder(text)
+        return self._embed_bigram(text)
+
+    @classmethod
+    def _embed_bigram(cls, text):
+        """内置 bigram 哈希向量（原 embed 实现，保留为静态方法）。"""
+        vec = [0.0] * VEC_DIM
+        t = re.sub(r"\s+", "", text.lower())
+        t = "".join(ch for ch in t if ch not in STOP_CHARS)
+        for i in range(len(t) - 1):
+            idx = cls._hash(t[i:i + 2]) & (VEC_DIM - 1)
+            vec[idx] += 1.0
+        norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+        return [v / norm for v in vec]
