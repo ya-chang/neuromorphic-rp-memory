@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """
-roleplay-memory — 角色扮演对话记忆系统
+roleplay-memory — 角色扮演对话记忆系统（NMAFC 魔改版）
 
-核心特性：
+魔改核心：把"命中达阈值才压缩"的硬开关，升级为 NMAFC 神经形态记忆的
+连续权重驱动——三层分类衰减 + LTP 强化 + 巩固晋升。
+
+  · 时序压缩：Ebbinghaus 指数衰减，三层分类（Core/Active/Ephemeral）
+  · 活跃度加一：LTP 强化，命中时权重重置、巩固指数 k+1、衰减时钟重置
+  · 活跃度驱动检索：λ_eff = λ_base·e^(-η·k)，活跃度越高衰减越慢、越易浮到前列
+  · 巩固晋升：k 达阈值晋升 CoreAnchor 永久保护，对应主动整理/主动提话题
   · 原文库 + 压缩库两级存储，原文永不删除，随时可定位
-  · 活跃度驱动压缩：未活跃不压缩，命中达阈值才压缩，原文保留垫底
-  · 多类型分类：文字库 / 文件库（条目定位）/ 图片库，统一接口可扩展
-  · 纵横检索：横向单类型多维（关键词+向量融合），纵向跨类型统一召回
+  · 多类型分类：文字库 / 文件库（条目定位）/ 图片库
+  · 纵横检索：关键词 + 本地向量 + 权重衰减融合，跨类型统一召回
   · 少 token 模式：上下文按预算裁剪，设定与检索命中永不裁
   · JSON 文件存储，零依赖（除 LLM 调用），轻量高度自定义
 
@@ -20,9 +25,13 @@ roleplay-memory — 角色扮演对话记忆系统
 import json, math, os, re, time
 
 from config import (
-    RECENT, COMPRESS_USE, COMP_WIN, TOP_K, RAW_TOP_K, DECAY_DAYS,
+    RECENT, LAMBDA_CORE, LAMBDA_ACTIVE, LAMBDA_EPHEMERAL, ETA,
+    REM_INTERVAL, K_PROMOTE, COMPRESS_USE, COMP_WIN, TOP_K, RAW_TOP_K,
     TOKEN_BUDGET, VEC_DIM, SUMMARY_MODEL, EXTRACT_MODEL, API_BASE, API_KEY,
 )
+
+# tau 层级：0=CoreAnchor 永不衰减 / 1=ActiveContext 中速 / 2=EphemeralState 快速
+TAU_CORE, TAU_ACTIVE, TAU_EPHEMERAL = 0, 1, 2
 
 SUMMARY_PROMPT = (
     "请把下面的对话压缩成一段中文摘要，保留人物关系、关键事件、"
@@ -113,13 +122,53 @@ class MemoryStore:
     def _terms(query):
         return set(re.findall(r"[\w\u4e00-\u9fff]+", query.lower()))
 
-    def _fuse_score(self, content, terms, vec_q, ts, imp):
-        """关键词命中 + 向量余弦 + 时间衰减 + 重要性，融合排序。"""
+    # ---------- NMAFC 核心：衰减 / 强化 / 巩固 ----------
+    def _current_turn(self, session_id):
+        """当前轮次 = 原文条数 // 2（一问一答算一轮），无需持久化。"""
+        return len(self.t_raw.get(session_id, [])) // 2
+
+    def _lambda_base(self, tau):
+        return (LAMBDA_CORE, LAMBDA_ACTIVE, LAMBDA_EPHEMERAL)[tau]
+
+    def _decay(self, tau, k, lr_turn, cur_turn):
+        """Ebbinghaus 衰减：w = e^(-λ_eff·Δt)，λ_eff = λ_base·e^(-η·k)。"""
+        lam = self._lambda_base(tau)
+        lam_eff = lam * math.exp(-ETA * k)
+        dt = max(0, cur_turn - lr_turn)
+        return math.exp(-lam_eff * dt)
+
+    def _ltp(self, item, cur_turn):
+        """LTP 强化：命中时权重重置、k+1、衰减时钟重置。"""
+        item["w"] = 1.0
+        item["k"] = item.get("k", 0) + 1
+        item["lr"] = cur_turn
+
+    def _consolidate(self, session_id):
+        """REM 巩固：每 REM_INTERVAL 轮，k≥K_PROMOTE 的 Active 晋升 Core。"""
+        cur = self._current_turn(session_id)
+        if cur == 0 or cur % REM_INTERVAL != 0:
+            return
+        comp = self.t_comp.setdefault(session_id, {})
+        promoted = 0
+        for bucket in ("sum", "mem"):
+            for item in comp.get(bucket, []):
+                if item.get("tau") == TAU_ACTIVE and item.get("k", 0) >= K_PROMOTE:
+                    item["tau"] = TAU_CORE
+                    item["w"] = 1.0
+                    promoted += 1
+        if promoted:
+            self._save("t_comp")
+
+    def _score(self, content, terms, vec_q, item, cur_turn):
+        """融合排序：关键词命中·权重 + 向量余弦 + 重要性 + 巩固指数。
+        权重 w 已含衰减，高活跃度自然浮到前列。"""
         kw = sum(1 for t in terms if t in content.lower())
         cos = self.cos(vec_q, self.embed(content))
-        age = (time.time() - ts) / 86400
-        decay = math.exp(-age / DECAY_DAYS)
-        return kw * 2.0 * decay + cos * 1.5 + imp
+        w = self._decay(item.get("tau", TAU_ACTIVE),
+                        item.get("k", 0), item.get("lr", 0), cur_turn)
+        imp = item.get("imp", 5)
+        k = item.get("k", 0)
+        return kw * 2.0 * w + cos * 1.5 + imp + k * 0.05
 
     # ---------- L3 角色设定 ----------
     def set_persona(self, session_id, content):
@@ -166,7 +215,9 @@ class MemoryStore:
         self._save("t_raw")
 
     def _maybe_compress(self, session_id, raw_hits):
-        """活跃度驱动：命中原文 use 达阈值 -> 压缩区间进压缩库，原文保留。"""
+        """活跃度驱动：命中原文 use 达阈值 -> 压缩进压缩库，原文保留垫底。
+        压缩条目初始权重 w=1.0、k=0、tau=Active。"""
+        cur = self._current_turn(session_id)
         for h in raw_hits:
             if h["use"] < COMPRESS_USE:
                 continue
@@ -188,10 +239,11 @@ class MemoryStore:
             comp = self.t_comp.setdefault(session_id, {})
             comp.setdefault("sum", []).append(
                 {"c": digest, "from": start, "to": end,
-                 "ts": int(time.time()), "imp": 5,
+                 "ts": int(time.time()), "w": 1.0, "k": 0,
+                 "tau": TAU_ACTIVE, "lr": cur, "imp": 5,
                  "lu": int(time.time())})
             for m in self.extract_memories(texts):
-                self.store_memory(session_id, **m)
+                self.store_memory(session_id, cur=cur, **m)
             self._save("t_comp")
 
     # ---------- L2 条目抽取 ----------
@@ -226,14 +278,15 @@ class MemoryStore:
     @staticmethod
     def _local_summary(texts):
         """无 API 时的本地摘要兜底：拼接前若干条，截断到 200 字。"""
-        digest = "；".join(texts[:8])
-        return digest[:200]
+        return "；".join(texts[:8])[:200]
 
     def store_memory(self, session_id, category, content, importance=5,
-                     action="add", old_content=None):
+                     action="add", old_content=None, cur=None):
         content = (content or "").strip()
         if not content:
             return
+        if cur is None:
+            cur = self._current_turn(session_id)
         comp = self.t_comp.setdefault(session_id, {})
         mem = comp.setdefault("mem", [])
         if action == "delete":
@@ -246,73 +299,76 @@ class MemoryStore:
             for m in mem:
                 if m["c"] == content:
                     m["imp"] = max(m["imp"], importance)
-                    m["ts"] = int(time.time())
+                    self._ltp(m, cur)   # 已有条目命中也强化
         else:
             mem.append({"c": content, "cat": category,
                         "ts": int(time.time()),
-                        "imp": importance, "lu": int(time.time())})
+                        "w": 1.0, "k": 0, "tau": TAU_ACTIVE,
+                        "lr": cur, "imp": importance,
+                        "lu": int(time.time())})
         self._save("t_comp")
 
     # ---------- 文字检索：压缩库优先，原文库兜底 ----------
     def _search_comp(self, session_id, terms, vec_q, top_k):
+        cur = self._current_turn(session_id)
         comp = self.t_comp.get(session_id, {})
         scored = []
         for s in comp.get("sum", []):
-            sc = self._fuse_score(s["c"], terms, vec_q,
-                                  s.get("ts", 0), s.get("imp", 5))
+            sc = self._score(s["c"], terms, vec_q, s, cur)
             if sc > 0:
                 scored.append((sc, s, "summary"))
         for m in comp.get("mem", []):
-            sc = self._fuse_score(m["c"], terms, vec_q,
-                                  m.get("ts", 0), m.get("imp", 5))
+            sc = self._score(m["c"], terms, vec_q, m, cur)
             if sc > 0:
                 scored.append((sc, m, "memory"))
         scored.sort(key=lambda x: x[0], reverse=True)
-        return [{"c": s["c"], "imp": s.get("imp", 5),
-                 "ts": s.get("ts", 0), "kind": k}
+        return [{"c": s["c"], "imp": s.get("imp", 5), "k": s.get("k", 0),
+                 "tau": s.get("tau", TAU_ACTIVE), "kind": k}
                 for _, s, k in scored[:top_k]]
 
     def _search_raw(self, session_id, terms, vec_q, top_k):
         scored = []
         for m in self.t_raw.get(session_id, []):
-            sc = self._fuse_score(m["c"], terms, vec_q,
-                                  m.get("ts", 0), 5)
+            kw = sum(1 for t in terms if t in m["c"].lower())
+            cos = self.cos(vec_q, self.embed(m["c"]))
+            sc = kw * 2.0 + cos * 1.5
             if sc > 0:
                 scored.append((sc, m))
         scored.sort(key=lambda x: x[0], reverse=True)
         return [{"c": m["c"], "id": m["id"], "r": m["r"],
-                 "ts": m.get("ts", 0), "use": m.get("use", 0)}
+                 "use": m.get("use", 0)}
                 for _, m in scored[:top_k]]
 
     def retrieve_text(self, session_id, query,
                       comp_k=TOP_K, raw_k=RAW_TOP_K):
         """返回 (命中列表, 命中层)。压缩库优先，原文库兜底。
-        命中原文累加 use，达阈值触发压缩（原文保留垫底）。"""
+        命中压缩库条目 -> LTP 强化；命中原文 -> use+1 并触发压缩。"""
         terms = self._terms(query)
         vec_q = self.embed(query)
+        cur = self._current_turn(session_id)
         hits = self._search_comp(session_id, terms, vec_q, comp_k)
         if hits:
-            self._touch(session_id, hits)
+            # LTP 强化命中的压缩库条目
+            comp = self.t_comp.setdefault(session_id, {})
+            for h in hits:
+                for bucket in ("sum", "mem"):
+                    for item in comp.get(bucket, []):
+                        if item["c"] == h["c"]:
+                            self._ltp(item, cur)
+                            item["lu"] = int(time.time())
+            self._save("t_comp")
+            self._consolidate(session_id)
             return hits, "compressed"
         hits = self._search_raw(session_id, terms, vec_q, raw_k)
         if hits:
             self._bump_use(session_id, hits)
             self._maybe_compress(session_id, hits)
+            self._consolidate(session_id)
             return hits, "raw"
         return [], None
 
-    def _touch(self, session_id, hits):
-        comp = self.t_comp.setdefault(session_id, {})
-        for h in hits:
-            for bucket in ("sum", "mem"):
-                for item in comp.get(bucket, []):
-                    if item["c"] == h["c"]:
-                        item["lu"] = int(time.time())
-        self._save("t_comp")
-
     # ---------- 文件库：条目定位 ----------
     def add_file(self, session_id, path, location, summary):
-        """path=文件路径, location=条目定位(章节/行/页/锚点), summary=摘要"""
         self.files.setdefault(session_id, []).append(
             {"p": path, "l": location, "c": summary,
              "ts": int(time.time()), "use": 0})
@@ -324,8 +380,9 @@ class MemoryStore:
         scored = []
         for f in self.files.get(session_id, []):
             content = f"{f['p']} {f['l']} {f['c']}"
-            sc = self._fuse_score(content, terms, vec_q,
-                                  f.get("ts", 0), f.get("use", 1) + 3)
+            kw = sum(1 for t in terms if t in content.lower())
+            cos = self.cos(vec_q, self.embed(content))
+            sc = kw * 2.0 + cos * 1.5 + f.get("use", 1) + 3
             if sc > 0:
                 scored.append((sc, f))
         scored.sort(key=lambda x: x[0], reverse=True)
@@ -348,8 +405,9 @@ class MemoryStore:
         scored = []
         for img in self.images.get(session_id, []):
             content = f"{img['d']} {img['t']}"
-            sc = self._fuse_score(content, terms, vec_q,
-                                  img.get("ts", 0), img.get("use", 1) + 3)
+            kw = sum(1 for t in terms if t in content.lower())
+            cos = self.cos(vec_q, self.embed(content))
+            sc = kw * 2.0 + cos * 1.5 + img.get("use", 1) + 3
             if sc > 0:
                 scored.append((sc, img))
         scored.sort(key=lambda x: x[0], reverse=True)
@@ -415,7 +473,8 @@ class MemoryStore:
                     lines = []
                     for m in hits:
                         tag = "原文" if src == "raw" else "压缩"
-                        lines.append(f"- [{tag}] {m['c']}")
+                        k = m.get("k", 0)
+                        lines.append(f"- [{tag}·活跃{k}] {m['c']}")
                     parts.append(("fixed", "【相关记忆】\n"
                                   + "\n".join(lines)))
             if "file" in types:
@@ -469,12 +528,18 @@ class MemoryStore:
     # ---------- MD 导出 ----------
     def export_md(self, session_id):
         comp = self.t_comp.get(session_id, {})
+        tau_name = {0: "Core", 1: "Active", 2: "Ephemeral"}
         lines = [f"# {session_id}", "", "## 摘要"]
         for s in comp.get("sum", []):
-            lines.append(f"- [{s.get('from')}-{s.get('to')}] {s['c']}")
+            lines.append(
+                f"- [{s.get('from')}-{s.get('to')}] "
+                f"[{tau_name.get(s.get('tau',1),'Active')}·k{s.get('k',0)}] "
+                f"{s['c']}")
         lines += ["", "## 记忆"]
         for m in comp.get("mem", []):
-            lines.append(f"- [{m.get('cat', '')}·{m.get('imp', 5)}] {m['c']}")
+            lines.append(
+                f"- [{m.get('cat','')}·{tau_name.get(m.get('tau',1),'Active')}"
+                f"·k{m.get('k',0)}] {m['c']}")
         lines += ["", "## 文件"]
         for f in self.files.get(session_id, []):
             lines.append(f"- {f['p']} @{f['l']}：{f['c']}")
@@ -485,12 +550,13 @@ class MemoryStore:
 
     # ---------- 遗忘与清理 ----------
     def decay_cleanup(self):
-        now = int(time.time())
+        """清理衰减到极低权重的 Ephemeral 条目（Core/Active 不动）。"""
         for sid, comp in self.t_comp.items():
+            cur = self._current_turn(sid)
             for bucket in ("sum", "mem"):
                 comp[bucket] = [
                     m for m in comp.get(bucket, [])
-                    if not (m.get("imp", 5) < 3
-                            and (m.get("lu") is None
-                                 or m.get("lu", 0) < now - 30 * 86400))]
+                    if not (m.get("tau") == TAU_EPHEMERAL
+                            and self._decay(TAU_EPHEMERAL, m.get("k", 0),
+                                            m.get("lr", 0), cur) < 0.05)]
         self._save("t_comp")
