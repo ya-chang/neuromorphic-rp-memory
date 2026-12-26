@@ -2,3 +2,4 @@ target/
 *.db
 memory/
 .DS_Store
+eval/out/

@@ -60,3 +60,63 @@ fn remember_forget_export_import() {
     assert!(x.inspect("u").entries.iter().all(|e| e.id != id));
     assert!(!x.forget("u", &id), "重复删除应为 false");
 }
+
+#[test]
+fn long_address_not_truncated() {
+    // 回归：地点规则懒惰匹配曾把「海州市中山路88号」截成「住在海州市中山」；
+    // 现住捕获上限 10 字曾截断 13 字完整地址。
+    let x = Xuji::in_memory();
+    x.record("u", "user", "我搬家了，现在住在海州市中山路88号");
+    let insp = x.inspect("u");
+    assert!(
+        insp.entries.iter().any(|e| e.content.contains("海州市中山路88号")),
+        "完整地址应入库: {:?}",
+        insp.entries.iter().map(|e| &e.content).collect::<Vec<_>>()
+    );
+    assert!(
+        !insp.entries.iter().any(|e| e.content.ends_with("海州市中山")),
+        "不得留截断碎片: {:?}",
+        insp.entries.iter().map(|e| &e.content).collect::<Vec<_>>()
+    );
+    let y = Xuji::in_memory();
+    y.record("u", "user", "我现在住在海州市中山路88号3栋502室");
+    let insp = y.inspect("u");
+    assert!(
+        insp.entries.iter().any(|e| e.content.contains("海州市中山路88号3栋502室")),
+        "13字地址应完整: {:?}",
+        insp.entries.iter().map(|e| &e.content).collect::<Vec<_>>()
+    );
+    let r = y.recall("u", "我住在哪里", None);
+    assert!(r.injection.contains("88号"), "注入应含门牌: {}", r.injection);
+}
+
+#[test]
+fn promise_across_comma_not_fragment() {
+    // 回归：逗号切段曾把约定抽成「约定：好了」，事项段无关键词丢失。
+    let x = Xuji::in_memory();
+    x.record("u", "user", "我们约定好了，每年1月一起去看海");
+    let insp = x.inspect("u");
+    assert!(
+        insp.entries.iter().any(|e| e.content.contains("看海")),
+        "约定事项应入库: {:?}",
+        insp.entries.iter().map(|e| &e.content).collect::<Vec<_>>()
+    );
+    assert!(
+        !insp.entries.iter().any(|e| e.content == "约定：好了"),
+        "不得留裸碎片: {:?}",
+        insp.entries.iter().map(|e| &e.content).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn job_starting_with_stop_char_kept() {
+    // 回归（百万评测发现）：「会计」首字是停用字，曾被清洗剥成「计」丢弃。
+    let x = Xuji::in_memory();
+    x.record("u", "user", "我是做会计的");
+    let insp = x.inspect("u");
+    assert!(
+        insp.entries.iter().any(|e| e.content.contains("会计")),
+        "工作应入库: {:?}",
+        insp.entries.iter().map(|e| &e.content).collect::<Vec<_>>()
+    );
+}

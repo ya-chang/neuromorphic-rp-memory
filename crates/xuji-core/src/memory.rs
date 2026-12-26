@@ -451,10 +451,22 @@ impl MemoryStore for InMemoryStore {
     }
 
     fn save_session(&self, friend_id: &str, sess: &SessionMemory) {
+        // 倒排索引是派生数据（load 时 rebuild_index 重建），不克隆它：
+        // 逐条 record 整会话 clone 含索引是百万条写入热点（244 条/秒）。
+        let snapshot = SessionMemory {
+            persona: sess.persona.clone(),
+            summary_mode: sess.summary_mode.clone(),
+            llm_summary_attempts: sess.llm_summary_attempts,
+            llm_summary_retry_at: sess.llm_summary_retry_at,
+            raw: sess.raw.clone(),
+            sum: sess.sum.clone(),
+            mem: sess.mem.clone(),
+            index: Default::default(),
+        };
         self.sessions
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(friend_id.to_string(), sess.clone());
+            .insert(friend_id.to_string(), snapshot);
     }
 }
 
@@ -1135,32 +1147,35 @@ pub fn terms(query: &str) -> BTreeSet<String> {
 // ---------------------------------------------------------------------------
 fn idx_add(sess: &mut SessionMemory, sid: &str, item_key: &str, content: &str) {
     let value = item_key.to_string();
+    // raw:{id} 的 id 单调递增、永不重加，跳过线性 contains（keys 可达数百，
+    // 每条消息每词扫一遍是百万条写入的主要热点）；sum:/mem: 会重加需查重。
+    let unique_key = item_key.starts_with("raw:");
     for term in index_terms(content) {
         let sessions = sess.index.entry(term).or_default();
         let keys = sessions.entry(sid.to_string()).or_default();
-        if !keys.contains(&value) {
+        if unique_key || !keys.contains(&value) {
             keys.push(value.clone());
         }
     }
 }
 
-fn idx_remove(sess: &mut SessionMemory, sid: &str, item_key: &str) {
-    let mut empty_terms = Vec::new();
-    for (term, sessions) in sess.index.iter_mut() {
-        let mut empty_sid = false;
-        if let Some(keys) = sessions.get_mut(sid) {
-            keys.retain(|key| key != item_key);
-            empty_sid = keys.is_empty();
+/// 只扫被删条目自身的词条，不扫全索引（旧实现每次轮转删一条 raw 都遍历
+/// 全部词条，百万条规模下是写入热点）。content 为被删条目原文。
+fn idx_remove(sess: &mut SessionMemory, sid: &str, item_key: &str, content: &str) {
+    for term in index_terms(content) {
+        let mut drop_term = false;
+        if let Some(sessions) = sess.index.get_mut(&term) {
+            if let Some(keys) = sessions.get_mut(sid) {
+                keys.retain(|key| key != item_key);
+                if keys.is_empty() {
+                    sessions.remove(sid);
+                }
+            }
+            drop_term = sessions.is_empty();
         }
-        if empty_sid {
-            sessions.remove(sid);
+        if drop_term {
+            sess.index.remove(&term);
         }
-        if sessions.is_empty() {
-            empty_terms.push(term.clone());
-        }
-    }
-    for term in empty_terms {
-        sess.index.remove(&term);
     }
 }
 
@@ -1561,8 +1576,13 @@ fn clean_captured(raw: &str) -> Option<String> {
         .next()
         .map(|c| is_stop(c) || CAPTURE_EDGE_PUNCT.contains(c))
         .unwrap_or(true);
+    // 首部只剥标点与「的」碎片头：停用字全剥会把「会计」剥成「计」、
+    // 「南京」类值首字误删。尾部停用字/标点照剥（语气尾巴）。
     let cleaned: String = trimmed
-        .trim_matches(|c: char| is_stop(c) || CAPTURE_EDGE_PUNCT.contains(c))
+        .trim_start_matches(|c: char| {
+            CAPTURE_EDGE_PUNCT.contains(c) || "的了也是就都还很又再才便却".contains(c)
+        })
+        .trim_end_matches(|c: char| is_stop(c) || CAPTURE_EDGE_PUNCT.contains(c))
         .to_string();
     if cleaned.chars().count() < 2 {
         return None;
@@ -1633,8 +1653,32 @@ pub fn local_extract(texts: &[String]) -> Vec<(String, String, i32)> {
                             }
                         }
                         for part in captures.iter().skip(1).flatten() {
+                            // 地点规则懒惰匹配以山/城/街等字收尾，「中山路88号」
+                            // 会在「中山」停住截断地址。捕获后若紧跟路/街/巷/弄
+                            // 或门牌数字，续接完整地址段再清洗。
+                            let extended;
+                            let raw_part = if *category == "地点" {
+                                let rest = &text[part.end()..];
+                                let cont: String = rest
+                                    .chars()
+                                    .take_while(|c| {
+                                        c.is_ascii_digit()
+                                            || "路街巷弄号栋幢单元室楼层院桥".contains(*c)
+                                    })
+                                    .collect();
+                                if cont.starts_with(['路', '街', '巷', '弄'])
+                                    || cont.chars().next().is_some_and(|c| c.is_ascii_digit())
+                                {
+                                    extended = format!("{}{cont}", part.as_str());
+                                    extended.as_str()
+                                } else {
+                                    part.as_str()
+                                }
+                            } else {
+                                part.as_str()
+                            };
                             // 回归修复：分词碎片（如「的颜色」「的，对吧。」）不再进压缩记忆桶
-                            if let Some(value) = clean_captured(part.as_str()) {
+                            if let Some(value) = clean_captured(raw_part) {
                                 found
                                     .entry((*category).to_string())
                                     .or_default()
@@ -1834,7 +1878,9 @@ fn implicit_regexes() -> &'static Vec<Regex> {
             // 9 习惯：我习惯熬夜 / 我每天早上跑步 / 我总是晚睡
             r"我(?:习惯|每天|总是|经常)(.{1,15})",
             // 10 现住：我住在杭州 / 我搬到成都了 / 现在在上海生活
-            r"我(?:现在)?(?:住在|搬到|搬去了?|定居在?)(.{1,10})",
+            // 捕获上限 20：完整地址「海州市中山路88号3栋502室」13 字，
+            // 旧上限 10 会截断长值（絮记评测前修复）。
+            r"我(?:现在)?(?:住在|搬到|搬去了?|定居在?)(.{1,20})",
             // 11 老家/籍贯：我老家在四川 / 我是四川人
             r"(?:我)?老家(?:在|是)(.{1,10})",
             // 12 工作：我在医院上班 / 我做设计的 / 我转行做产品了
@@ -2052,14 +2098,16 @@ fn implicit_facts(
     } else if let Some(value) = cap(18, 1) {
         push(&mut out, "设定", format!("设定：{value}人"), 8, TAU_CORE);
     }
-    if let Some(value) = cap(12, 1) {
+    // 工作值用 cap_food 口径：首字是停用字的职业（会计/司机）实义计数会
+    // 被误杀（百万评测发现 subject-7 会计丢失）。
+    if let Some(value) = cap_food(12, 1) {
         // 「我做饭很好吃/做家务/做梦」不是职业。
         let not_job = ["饭", "菜", "家务", "作业", "梦", "运动"]
             .iter()
             .any(|w| value.starts_with(w))
             || value.contains('好')
             || value.contains('很');
-        if meaningful_count(&value) >= 2 && !not_job {
+        if value.chars().count() >= 2 && meaningful_count(&value) >= 1 && !not_job {
             push(&mut out, "工作", format!("工作：做{value}"), 8, TAU_CORE);
         }
     }
@@ -2248,11 +2296,31 @@ pub fn extract_facts(content: &str) -> Vec<ExtractedFact> {
     let mut last_relation: Option<String> = None;
     let mut last_pref: Option<String> = None;
     // 按句与逗号分段：同句「喜欢蓝色，不喜欢红色」分开标注，捕获也不跨子句带碎片。
-    for segment in content.split(['。', '！', '？', '；', '，', '\n']) {
-        let segment = segment.trim();
-        if segment.is_empty() {
-            continue;
+    // 例外：「我们约定好了，每年1月一起去看海」逗号切段后约定只剩「好了」，
+    // 裸承诺段（约定好了/说好了/答应了结尾且无事项）与下一段合并再抽。
+    let raw_segments: Vec<&str> = content
+        .split(['。', '！', '？', '；', '，', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut segments: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < raw_segments.len() {
+        let seg = raw_segments[i];
+        let bare_promise = ["约定好了", "说好了", "答应了", "承诺了"]
+            .iter()
+            .any(|w| seg.ends_with(w))
+            && seg.chars().count() <= 8;
+        if bare_promise && i + 1 < raw_segments.len() {
+            segments.push(format!("{seg}，{}", raw_segments[i + 1]));
+            i += 2;
+        } else {
+            segments.push(seg.to_string());
+            i += 1;
         }
+    }
+    for segment in &segments {
+        let segment = segment.as_str();
         // 1.0.22 主体守卫（反向）：用户对 AI 说的事实（「你生日是1月1日」
         // 「你喜欢蓝色」「你叫小雨」）是 AI 的事实，不得记成用户生日/喜好。
         // 本段抽出的事实在段末统一改标 AI· 前缀；疑问语气（…吗）整段不抽。
@@ -2445,6 +2513,26 @@ pub fn extract_facts(content: &str) -> Vec<ExtractedFact> {
     // 改标后可能与先前 AI 事实同文，去重保留首条。
     let mut seen_text = std::collections::HashSet::new();
     facts.retain(|(_, c, _, _)| seen_text.insert(c.clone()));
+    // 同段已有「现状：住在X」锚点时，规则层「地点：住在X/地点：X」是同槽
+    // 重复（且可能更短），抑制之，避免双份占预算、短版抢注入。
+    let residence: Vec<String> = facts
+        .iter()
+        .filter(|(_, c, _, _)| c.starts_with("现状：住在") || c.starts_with("AI·现状：住在"))
+        .map(|(_, c, _, _)| c.clone())
+        .collect();
+    if !residence.is_empty() {
+        facts.retain(|(cat, c, _, _)| {
+            if cat != "地点" {
+                return true;
+            }
+            let value = c
+                .trim_start_matches("AI·")
+                .strip_prefix("地点：")
+                .unwrap_or(c);
+            let value = value.strip_prefix("住在").unwrap_or(value);
+            !residence.iter().any(|r| r.contains(value))
+        });
+    }
     facts
 }
 
@@ -3837,7 +3925,12 @@ fn add_text(sess: &mut SessionMemory, sid: &str, role: &str, content: &str) {
             if can_compress {
                 compress_entries(sess, sid, &[*id], cur);
             }
-            idx_remove(sess, sid, &format!("raw:{}", id));
+            let content = old
+                .iter()
+                .find(|m| m.id == *id)
+                .map(|m| m.c.clone())
+                .unwrap_or_default();
+            idx_remove(sess, sid, &format!("raw:{}", id), &content);
         }
         let mut keep = old[drop_count..].to_vec();
         keep.extend(recent);
