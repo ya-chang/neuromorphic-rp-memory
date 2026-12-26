@@ -1,0 +1,76 @@
+{
+  "interference": {
+    "by_slot_kind": {
+      "AI旧颜色": 44117,
+      "AI朋友生日": 43456,
+      "人名": 43595,
+      "假设地址": 43619,
+      "听说地址": 43453,
+      "地址": 43610,
+      "宠物": 43505,
+      "年龄": 43960,
+      "旧地址": 43908,
+      "旧颜色": 44041,
+      "生日": 43780,
+      "约定": 43633,
+      "老家": 44369,
+      "职业": 43849,
+      "过敏": 43864,
+      "颜色": 43547
+    },
+    "distinct_slot_values": 25576,
+    "msgs": 700306,
+    "note": "同槽第三方事实/旧值回忆/假设句/相似人名/改主意链A-B-C",
+    "ratio": 0.700306
+  },
+  "recall": {
+    "by_category": {
+      "AI自述": {
+        "ok": 2,
+        "total": 20
+      },
+      "事实": {
+        "ok": 44,
+        "total": 130
+      },
+      "冲突": {
+        "ok": 2,
+        "total": 50
+      },
+      "约定": {
+        "ok": 10,
+        "total": 30
+      },
+      "过期": {
+        "ok": 10,
+        "total": 10
+      },
+      "隔离": {
+        "ok": 19,
+        "total": 40
+      }
+    },
+    "est_tokens_max": 600,
+    "est_tokens_p50": 596,
+    "injection_ok": 87,
+    "injection_ok_rate": 0.3107142857142857,
+    "isolation_leak": 11,
+    "over_budget": 0,
+    "questions": 280,
+    "secs": 1.935831885
+  },
+  "scale": {
+    "messages_per_subject": 100000,
+    "note": "一百万条中文对话消息口径（合成埋点，固定种子）",
+    "subjects": 10,
+    "total_messages": 1000000
+  },
+  "write": {
+    "entries_total": 20951,
+    "export_json_bytes_total": 7721406,
+    "extracted_entries_delta_sum": 20971,
+    "msgs_per_sec": 677.139673333448,
+    "secs": 1476.800192606,
+    "superseded_total": 770
+  }
+}

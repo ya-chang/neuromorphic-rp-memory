@@ -118,14 +118,12 @@ impl Xuji {
 
     /// 记录一轮对话文本，本地抽取事实入库（零 Token，不调 LLM）。
     pub fn record(&self, subject: &str, role: &str, text: &str) -> RecordReport {
-        let before = self.mem.memories(subject).len();
-        self.mem.record_for(subject, role, text);
-        let total = self.mem.memories(subject).len();
+        let (before, total, raw_messages) = self.mem.record_for_count(subject, role, text);
         RecordReport {
             subject: subject.to_string(),
             extracted: total.saturating_sub(before),
             total_entries: total,
-            raw_messages: self.mem.raw_len(subject),
+            raw_messages,
         }
     }
 

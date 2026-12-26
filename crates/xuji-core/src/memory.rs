@@ -240,7 +240,7 @@ pub struct RawMessage {
 }
 
 /// sum / mem 两个桶共用同一条目结构；缺失字段按上游默认值反序列化。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Entry {
     pub c: String,
     #[serde(default)]
@@ -283,6 +283,45 @@ pub struct Entry {
     /// 旧数据为空，注入时懒生成（title_card()）。摘要条目留空。
     #[serde(default)]
     pub title: String,
+    /// 去重扫描的 embedding 缓存（派生数据不落库；c 变更处必须清空）。
+    /// 高干扰评测实测：无缓存时每条新事实对全部存量重算 embed+判别词，
+    /// 写入随条目数超线性变慢（1万条10.4秒量级且持续恶化）。
+    #[serde(skip)]
+    pub vec_cache: Vec<f32>,
+    #[serde(skip)]
+    pub disc_cache: Option<BTreeSet<String>>,
+    #[serde(skip)]
+    pub key_cache: Option<Option<String>>,
+}
+
+/// 克隆不清缓存会让索引重建/会话快照逐条复制 256 维向量与判别词集
+/// （高干扰评测热点）；缓存是派生数据，克隆体按需重算，语义不变。
+impl Clone for Entry {
+    fn clone(&self) -> Self {
+        Self {
+            c: self.c.clone(),
+            cat: self.cat.clone(),
+            from: self.from,
+            to: self.to,
+            src_ids: self.src_ids.clone(),
+            seq: self.seq,
+            ts: self.ts,
+            w: self.w,
+            k: self.k,
+            tau: self.tau,
+            layer: self.layer.clone(),
+            lr: self.lr,
+            imp: self.imp,
+            lu: self.lu,
+            state: self.state.clone(),
+            method: self.method.clone(),
+            tokens: self.tokens,
+            title: self.title.clone(),
+            vec_cache: Vec::new(),
+            disc_cache: None,
+            key_cache: None,
+        }
+    }
 }
 
 /// 1.0.31 B 融入 S1：本地规则生成标题卡（零 Token）。
@@ -315,7 +354,10 @@ pub fn layer_name(tau: u8) -> &'static str {
 
 fn sync_layers(sess: &mut SessionMemory) {
     for item in sess.sum.iter_mut().chain(sess.mem.iter_mut()) {
-        item.layer = layer_name(item.tau).to_string();
+        let name = layer_name(item.tau);
+        if item.layer != name {
+            item.layer = name.to_string();
+        }
     }
 }
 
@@ -340,6 +382,9 @@ impl Entry {
             method: String::new(),
             tokens: None,
             title: make_title_card(category, content),
+            vec_cache: Vec::new(),
+            disc_cache: None,
+            key_cache: None,
         }
     }
 
@@ -385,6 +430,9 @@ impl Entry {
             method: "local".to_string(),
             tokens: None,
             title: String::new(),
+            vec_cache: Vec::new(),
+            disc_cache: None,
+            key_cache: None,
         }
     }
 }
@@ -423,6 +471,12 @@ pub trait MemoryStore: Send + Sync {
         (self.load_session(friend_id), true)
     }
     fn save_session(&self, friend_id: &str, sess: &SessionMemory);
+    /// 易失存储（进程内）：逐条 save 是整会话克隆，百万条写入热点；
+    /// Memory 跳过逐条 save，销毁时统一刷回（共享同一 store 的新
+    /// Memory 实例仍能读到，见 store_roundtrip 测试）。
+    fn volatile(&self) -> bool {
+        false
+    }
 }
 
 /// 进程内存储：测试与无外部依赖时的默认实现（不落盘）。
@@ -1360,6 +1414,7 @@ pub fn consolidate(sess: &mut SessionMemory, sid: &str) -> (u32, u32) {
             if promotable(item) && (item.imp >= 9 || cores < CORE_ANCHOR_CAP) {
                 // 1.0.22 晋升即存短式：长摘要/长句晋升锚点后不再整段强制注入。
                 item.c = compress_anchor_text(&item.c, ANCHOR_STORE_CHAR_CAP);
+                item.vec_cache.clear(); item.disc_cache = None; item.key_cache = None;
                 item.title = make_title_card(&item.cat, &item.c);
                 item.tau = TAU_CORE;
                 item.layer = layer_name(TAU_CORE).to_string();
@@ -1476,6 +1531,7 @@ pub fn dream(sess: &mut SessionMemory, sid: &str) -> DreamReport {
     for item in sums.iter_mut().chain(sess.mem.iter_mut()) {
         if promotable(item) && (item.imp >= 9 || cores < CORE_ANCHOR_CAP) {
             item.c = compress_anchor_text(&item.c, ANCHOR_STORE_CHAR_CAP);
+                item.vec_cache.clear(); item.disc_cache = None; item.key_cache = None;
             item.title = make_title_card(&item.cat, &item.c);
             item.tau = TAU_CORE;
             item.layer = layer_name(TAU_CORE).to_string();
@@ -2470,6 +2526,56 @@ pub fn extract_facts(content: &str) -> Vec<ExtractedFact> {
             let text = format!("{label}：{value}");
             push_fact(&mut facts, (category, text, importance, tau));
         }
+        // 高干扰守卫（絮记百万条高干扰评测实测）：第三方同槽事实
+        // （朋友过敏/同事地址/姐姐喜好/公司约定）此前冒充用户锚点
+        // 挤爆 600 预算，真事实被挤出注入（命中率 31%）。段首主语
+        // 是第三方时，本段事实改标关系、降活跃层；近亲名字锚点保留。
+        // 假设/梦境句不是事实，整段不抽。
+        if ["如果", "要是", "假如", "梦到", "梦见"]
+            .iter()
+            .any(|w| segment.starts_with(w))
+        {
+            facts.truncate(seg_fact_start);
+        } else {
+            let owner = RELATION_NOUNS
+                .iter()
+                .find(|noun| {
+                    segment.starts_with(&format!("我{noun}"))
+                        || segment.starts_with(&format!("我的{noun}"))
+                        || segment.starts_with(*noun)
+                })
+                .map(|noun| noun.to_string())
+                .or_else(|| {
+                    if segment.starts_with("我们公司") || segment.starts_with("我公司") {
+                        Some("公司".to_string())
+                    } else if segment.starts_with("听说") {
+                        Some("听说".to_string())
+                    } else {
+                        None
+                    }
+                });
+            if let Some(owner) = owner {
+                const CLOSE_FAMILY: &[&str] = &[
+                    "妈妈", "爸爸", "母亲", "父亲", "哥哥", "姐姐", "弟弟", "妹妹",
+                    "爷爷", "奶奶", "外公", "外婆", "儿子", "女儿", "老婆", "老公",
+                    "女朋友", "男朋友", "对象",
+                ];
+                for fact in facts[seg_fact_start..].iter_mut() {
+                    let is_family_name = CLOSE_FAMILY.contains(&owner.as_str())
+                        && fact.0 == "关系"
+                        && fact.1.contains("叫");
+                    if is_family_name {
+                        continue;
+                    }
+                    if !fact.1.starts_with("关系：") {
+                        fact.1 = format!("关系：{owner}·{}", fact.1);
+                    }
+                    fact.0 = "关系".to_string();
+                    fact.2 = fact.2.min(6);
+                    fact.3 = TAU_ACTIVE;
+                }
+            }
+        }
         if ai_subject_segment {
             if question_like {
                 facts.truncate(seg_fact_start);
@@ -2738,7 +2844,14 @@ pub fn extract_assistant_facts(content: &str, persona: &str) -> Vec<ExtractedFac
         // 分层：稳定自述（生日/喜好/设定/关系/约定/健康/习惯/现状/工作/
         // 宠物/忌口/不太喜欢/不再喜欢/曾经喜欢）进锚点（imp 封顶 8、
         // 受 48 上限约束）；事件/时间/地点/情绪等瞬时内容只进活跃层。
-        let stable = !matches!(category.as_str(), "事件" | "时间" | "地点" | "情绪");
+        // AI 聊的第三方关系事实（朋友生日/同事地址）降活跃层，
+        // 不占锚点预算（高干扰评测：AI·关系朋友生日挤爆注入）。
+        let third_party_relation = label == "关系"
+            && ["朋友", "同事", "邻居", "同学", "听说", "老板", "室友"]
+                .iter()
+                .any(|w| value.starts_with(w));
+        let stable = !third_party_relation
+            && !matches!(category.as_str(), "事件" | "时间" | "地点" | "情绪");
         let (imp, tau) = if stable && importance >= 7 {
             (importance.min(8), TAU_CORE)
         } else if stable {
@@ -3190,6 +3303,7 @@ fn update_summaries(sess: &mut SessionMemory, sid: &str, cur: i64) {
         );
         if combined != sess.sum[i].c {
             sess.sum[i].c = combined.clone();
+        sess.sum[i].vec_cache.clear(); sess.sum[i].disc_cache = None; sess.sum[i].key_cache = None;
             // M5 修复轮 P1-11：合并后推进摘要水位（to/lr/lu），否则差值触发每条消息都命中。
             sess.sum[i].to = cur;
             for id in &recent_ids {
@@ -3270,10 +3384,10 @@ pub fn store_memory(
 /// 目标层为核心锚点时把已有条目晋升 tau 0，反之永不降级已有锚点
 /// （临时住宿槽例外：强制临时层）。
 /// 1.0.31 B 融入 S3：superseded 保留上限裁剪（删最旧，位置变化由调用方重建索引）。
-fn prune_superseded(sess: &mut SessionMemory) {
+fn prune_superseded(sess: &mut SessionMemory) -> bool {
     let total = sess.mem.iter().filter(|e| e.is_superseded()).count();
     if total <= SUPERSEDED_KEEP_MAX {
-        return;
+        return false;
     }
     let mut drop_left = total - SUPERSEDED_KEEP_MAX;
     sess.mem.retain(|e| {
@@ -3284,6 +3398,7 @@ fn prune_superseded(sess: &mut SessionMemory) {
             true
         }
     });
+    true
 }
 
 pub fn store_memory_layered(
@@ -3340,8 +3455,8 @@ fn store_memory_layered_origin(
     if let Some(k) = key.as_deref() {
         if k.contains(":过敏:") {
             let pref_key = k.replace(":过敏:", ":偏好:");
-            let mut changed = false;
-            for e in sess.mem.iter_mut() {
+            let mut changed: Vec<(usize, String)> = Vec::new();
+            for (idx, e) in sess.mem.iter_mut().enumerate() {
                 if e.cat != "anchor"
                     && !e.is_superseded()
                     && fact_conflict_key(&e.cat, &e.c, e.imp).as_deref()
@@ -3349,12 +3464,17 @@ fn store_memory_layered_origin(
                 {
                     // S3：同对象偏好标 superseded 保留可查，不再物理删除。
                     e.state = "superseded".to_string();
-                    changed = true;
+                    changed.push((idx, e.c.clone()));
                 }
             }
-            if changed {
-                prune_superseded(sess);
-                rebuild_mem_index(sess, sid);
+            if !changed.is_empty() {
+                if prune_superseded(sess) {
+                    rebuild_mem_index(sess, sid);
+                } else {
+                    for (idx, c) in &changed {
+                        idx_remove(sess, sid, &format!("mem:{idx}"), c);
+                    }
+                }
             }
         } else if k.contains(":偏好:") && !manual {
             let allergy_key = k.replace(":偏好:", ":过敏:");
@@ -3376,13 +3496,18 @@ fn store_memory_layered_origin(
     // 不检索（此前就地改写删除旧值），新条目继承层级/k 上限、imp 取高、
     // 合并全部溯源 src_ids。落库经 memories.meta.state 持久化标记。
     if let Some(key) = key.as_deref() {
+        for e in sess.mem.iter_mut() {
+            if e.key_cache.is_none() {
+                e.key_cache = Some(fact_conflict_key(&e.cat, &e.c, e.imp));
+            }
+        }
         let hits: Vec<usize> = sess
             .mem
             .iter()
             .enumerate()
             .filter(|(_, e)| {
                 !e.is_superseded()
-                    && fact_conflict_key(&e.cat, &e.c, e.imp).as_deref() == Some(key)
+                    && e.key_cache.as_ref().and_then(|k| k.as_deref()) == Some(key)
             })
             .map(|(i, _)| i)
             .collect();
@@ -3449,8 +3574,14 @@ fn store_memory_layered_origin(
                 item.lu = now();
                 ltp(item, cur);
                 if removed {
-                    prune_superseded(sess);
-                    rebuild_mem_index(sess, sid);
+                    if prune_superseded(sess) {
+                        rebuild_mem_index(sess, sid);
+                    } else {
+                        for &i in hits.iter().filter(|&&i| i != keep) {
+                            let c = sess.mem[i].c.clone();
+                            idx_remove(sess, sid, &format!("mem:{i}"), &c);
+                        }
+                    }
                     scrub_stale_summaries(sess, &removed_contents, content);
                 }
                 return;
@@ -3497,13 +3628,15 @@ fn store_memory_layered_origin(
             for &i in &hits {
                 sess.mem[i].state = "superseded".to_string();
             }
-            if let Some(item) = sess
+            let revived_pos = sess
                 .mem
-                .iter_mut()
-                .find(|e| e.is_superseded() && e.c == content)
-            {
+                .iter()
+                .position(|e| e.is_superseded() && e.c == content);
+            let new_index = revived_pos.unwrap_or(sess.mem.len());
+            if let Some(item) = revived_pos.map(|pos| &mut sess.mem[pos]) {
                 item.state = String::new();
                 item.cat = category.to_string();
+                item.key_cache = None;
                 item.imp = new_imp;
                 item.tau = new_tau;
                 item.layer = layer_name(new_tau).to_string();
@@ -3522,30 +3655,45 @@ fn store_memory_layered_origin(
                 ltp(&mut entry, cur);
                 sess.mem.push(entry);
             }
-            prune_superseded(sess);
-            // 旧词索引残留会让旧值仍可被检索命中，重建（superseded 不入索引）；
-            // 已生成摘要里的旧值段内替换为新值（历史叙述段保留）。
-            rebuild_mem_index(sess, sid);
+            // 增量索引：旧值移出、新值加入；prune 删条移位时才全量重建
+            // （高干扰下同槽冲突高频，全量重建是写入主热点）。
+            if prune_superseded(sess) {
+                rebuild_mem_index(sess, sid);
+            } else {
+                for (pos, &i) in hits.iter().enumerate() {
+                    idx_remove(sess, sid, &format!("mem:{i}"), &old_contents[pos]);
+                }
+                idx_add(sess, sid, &format!("mem:{new_index}"), content);
+            }
             scrub_stale_summaries(sess, &old_contents, content);
             return;
         }
     }
     let vec_c = embed(content);
+    // 稀疏点积：只遍历新向量非零维（约20维），与全256维 cos 结果逐位一致，
+    // 高干扰下存量千级条目逐条全维点积是写入热点。
+    let vec_c_sparse: Vec<(usize, f32)> = vec_c
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| **v != 0.0)
+        .map(|(i, v)| (i, *v))
+        .collect();
     // 锚点上限裁决须在借用 sess.mem 前算好（压测 B9）。
     let can_core = effective_tau(sess, TAU_CORE, importance.max(0)) == TAU_CORE || importance >= 9;
     let ai_subject = fact_is_ai_subject(category, content);
     let new_disc = discriminators(content);
-    let mut revived = false;
-    for item in sess.mem.iter_mut() {
+    let mut revived: Option<usize> = None;
+    for (item_idx, item) in sess.mem.iter_mut().enumerate() {
         if item.is_superseded() {
             // S3 翻回旧值：同文 superseded 条目复活（不另存同文双条，
             // 落库按 content 同步会互相吞没）；其余 superseded 不参与去重。
-            if !revived
+            if revived.is_none()
                 && item.c == content
                 && fact_is_ai_subject(&item.cat, &item.c) == ai_subject
             {
                 item.state = String::new();
                 item.cat = category.to_string();
+                item.key_cache = None;
                 item.imp = item.imp.max(importance);
                 item.title = make_title_card(category, content);
                 merge_src_ids(item, src_id);
@@ -3554,7 +3702,7 @@ fn store_memory_layered_origin(
                     item.layer = layer_name(TAU_CORE).to_string();
                 }
                 ltp(item, cur);
-                revived = true;
+                revived = Some(item_idx);
             }
             continue;
         }
@@ -3564,14 +3712,27 @@ fn store_memory_layered_origin(
             continue;
         }
         // 去重判别词守卫：仅差名字/数字/星期/极性的近似句不得合并。
+        if item.disc_cache.is_none() {
+            item.disc_cache = Some(discriminators(&item.c));
+        }
+        let item_disc = item.disc_cache.as_ref().unwrap();
         if item.c != content
             && !new_disc.is_empty()
-            && !discriminators(&item.c).is_empty()
-            && discriminators(&item.c) != new_disc
+            && !item_disc.is_empty()
+            && *item_disc != new_disc
         {
             continue;
         }
-        if item.c == content || cos(&vec_c, &embed(&item.c)) >= MEM_DEDUP_THRESHOLD {
+        if item.vec_cache.is_empty() {
+            item.vec_cache = embed(&item.c);
+        }
+        if item.c == content
+            || vec_c_sparse
+                .iter()
+                .map(|(i, v)| (*v as f64) * (item.vec_cache[*i] as f64))
+                .sum::<f64>()
+                >= MEM_DEDUP_THRESHOLD
+        {
             if item.title.trim().is_empty() {
                 item.title = make_title_card(&item.cat, &item.c);
             }
@@ -3586,8 +3747,8 @@ fn store_memory_layered_origin(
             return;
         }
     }
-    if revived {
-        rebuild_mem_index(sess, sid);
+    if let Some(idx) = revived {
+        idx_add(sess, sid, &format!("mem:{idx}"), content);
         return;
     }
     let mut entry = Entry::new_memory(category, content, importance, cur);
@@ -3890,13 +4051,13 @@ fn add_text(sess: &mut SessionMemory, sid: &str, role: &str, content: &str) {
         lr: 0,
     });
     idx_add(sess, sid, &format!("raw:{}", id), content);
-
     let cur = current_turn(sess);
     // 1.0.20 记忆修复①：用户消息入记忆时同步本地抽取事实（零 Token）——
     // 旧实现只在 raw 被召回 ≥3 次压缩时才抽取，生日/约定/喜好聊远了就丢。
     // 高重要度进锚点、其余进活跃层，语义去重防重复存（见 extract_facts）。
     if role == "user" {
-        for (category, fact, importance, tau) in extract_facts(content) {
+        let facts = extract_facts(content);
+        for (category, fact, importance, tau) in facts {
             store_memory_layered(sess, sid, &category, &fact, importance, tau, cur, Some(id));
         }
     } else if role == "assistant" {
@@ -4227,6 +4388,18 @@ pub struct Memory {
     store: Arc<dyn MemoryStore>,
 }
 
+impl Drop for Memory {
+    fn drop(&mut self) {
+        if self.store.volatile() {
+            if let Ok(map) = self.sessions.read() {
+                for (id, session) in map.iter() {
+                    self.store.save_session(id, session);
+                }
+            }
+        }
+    }
+}
+
 impl Default for Memory {
     fn default() -> Self {
         Self::with_store(InMemoryStore::new())
@@ -4290,8 +4463,14 @@ impl Memory {
         }
         let session = map.entry(id.to_string()).or_default();
         let result = f(session, id);
-        sync_layers(session);
-        self.store.save_session(id, session);
+        // 层级名只在写入路径同步（tau 只在写入时变）；读路径全量扫描
+        // 千级条目逐条 record 是高干扰写入热点。
+        if !_save_index {
+            sync_layers(session);
+        }
+        if !self.store.volatile() {
+            self.store.save_session(id, session);
+        }
         result
     }
 
@@ -4369,6 +4548,20 @@ impl Memory {
         self.with_session_write(friend_id, |session, sid| {
             add_text(session, sid, role, content)
         });
+    }
+
+    /// record + 计数一次会话进入完成（六动词 record 热路径）。
+    pub fn record_for_count(
+        &self,
+        friend_id: &str,
+        role: &str,
+        content: &str,
+    ) -> (usize, usize, usize) {
+        self.with_session_write(friend_id, |session, sid| {
+            let before = session.mem.len();
+            add_text(session, sid, role, content);
+            (before, session.mem.len(), session.raw.len())
+        })
     }
 
     pub fn retrieve(&self, query: &str) -> (Vec<Hit>, String) {
@@ -4670,6 +4863,12 @@ impl Memory {
 
     pub fn memories(&self, id: &str) -> Vec<Entry> {
         self.with_session(id, |session, _| session.mem.clone())
+    }
+
+    /// 只读条目计数（不克隆）：record 热路径只为报数克隆全部条目
+    /// 是高干扰百万条写入主热点（存量千级时每条消息克隆两次）。
+    pub fn memories_len(&self, id: &str) -> usize {
+        self.with_session(id, |session, _| session.mem.len())
     }
 
     pub fn original(&self, id: &str, src_id: i64) -> Option<RawMessage> {
@@ -5078,6 +5277,32 @@ mod tests {
         }
         assert!(memory.raw_len("rotation") <= RAW_MAX);
         assert!(memory.raw_len("rotation") > RAW_MAX / 2);
+    }
+
+    /// 高干扰守卫回归：第三方同槽事实不得冒充用户锚点，假设句不抽，
+    /// 近亲名字锚点保留（絮记百万条高干扰评测：命中率 31% 根因）。
+    #[test]
+    fn third_party_facts_do_not_become_user_anchors() {
+        let facts = extract_facts("我朋友小明对花生过敏，上次聚餐差点出事");
+        assert!(
+            facts.iter().all(|(_, c, _, tau)| !c.starts_with("健康：") && *tau != TAU_CORE),
+            "朋友过敏不得进用户健康锚点: {facts:?}"
+        );
+        let facts = extract_facts("如果我住在海州市中山路那边就好了");
+        assert!(
+            facts.iter().all(|(_, c, _, _)| !c.contains("中山路")),
+            "假设地址不得入库: {facts:?}"
+        );
+        let facts = extract_facts("我妈妈叫王芳");
+        assert!(
+            facts.iter().any(|(_, c, _, tau)| c.contains("妈妈叫王芳") && *tau == TAU_CORE),
+            "近亲名字锚点保留: {facts:?}"
+        );
+        let facts = extract_facts("我对花生过敏");
+        assert!(
+            facts.iter().any(|(_, c, _, tau)| c.starts_with("健康：") && *tau == TAU_CORE),
+            "本人过敏仍进锚点: {facts:?}"
+        );
     }
 
     #[test]
