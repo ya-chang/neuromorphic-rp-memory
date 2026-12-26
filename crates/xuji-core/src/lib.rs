@@ -1,0 +1,31 @@
+//! 絮记 Xuji — 本地文本记忆引擎（技术名 NMAFC）。
+//!
+//! 对话文本进来，本地零 Token 抽取成结构化记忆条目；下一轮按预算
+//! 装配注入（默认 600 Token 硬上限，标题卡先行、命中展开）；按主体
+//! 严格隔离，跨主体读取在 API 层不存在入口；记忆可读、可改、可删、
+//! 可溯源。只做文本记忆：不做多模态、不做文档 RAG、不做向量库。
+//!
+//! 六动词入口见 [`api::Xuji`]：record / recall / remember / forget /
+//! inspect / export+import。底层引擎见 [`memory`]，存储 trait 见
+//! [`memory::MemoryStore`]，默认内存实现与 JSON 文件实现（[`store_json`]）。
+
+pub mod api;
+pub mod memory;
+pub mod store_json;
+
+pub use api::{EntryView, InspectReport, RecallLine, RecallReport, RecordReport, Xuji};
+pub use memory::{Entry, InMemoryStore, Memory, MemoryStore, RawMessage, SessionMemory};
+pub use store_json::JsonFileMemoryStore;
+
+use serde::{Deserialize, Serialize};
+
+/// 一轮注入上下文的四段（记忆三层预算只算 core_anchors +
+/// relevant_memories；summaries 独立预算，recent_messages 不占记忆预算）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MemoryContext {
+    #[serde(default)]
+    pub core_anchors: Vec<String>,
+    pub relevant_memories: Vec<String>,
+    pub summaries: Vec<String>,
+    pub recent_messages: Vec<String>,
+}

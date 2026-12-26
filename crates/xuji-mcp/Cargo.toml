@@ -1,0 +1,12 @@
+[package]
+name = "xuji-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "絮记 Xuji MCP server（stdio）：六工具对应六动词，Agent 零代码接入文本记忆"
+
+[dependencies]
+xuji-core = { path = "../xuji-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

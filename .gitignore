@@ -1,7 +1,4 @@
-__pycache__/
-*.pyc
+target/
+*.db
 memory/
-_test_memory/
 .DS_Store
-.env
-*.log
