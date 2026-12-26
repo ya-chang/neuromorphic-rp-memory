@@ -40,6 +40,28 @@ cargo build --release -p xuji-mcp
 
 在支持 MCP 的 Agent 里把 `xuji-mcp` 注册为 stdio server（`--data-dir <目录>` 落盘，缺省内存存储），得到六个工具：`xuji_record` / `xuji_recall` / `xuji_remember` / `xuji_forget` / `xuji_inspect` / `xuji_export`，与六动词一一对应。
 
+## HTTP API + TypeScript SDK（App/服务端接入）
+
+```bash
+cargo run --release -p xuji-http -- --port 8787 --data-dir ./data
+```
+
+六动词对应 REST 路由（`POST /v1/record|recall|remember|forget|export|import`、
+`GET /v1/inspect?subject=`、`GET /healthz`），JSON 进出，错误体统一
+`{error:{code,message}}`。默认只绑 `127.0.0.1`；绑非回环地址必须带
+`--token`（或 `XUJI_TOKEN`），否则拒绝启动。路由与字段表见 [docs/API.md](docs/API.md)。
+
+TypeScript SDK 在 `sdk/typescript`（包名 `xuji-memory`，零运行时依赖，
+npm 未发布、仓库内使用）：
+
+```ts
+import { XujiClient } from "xuji-memory";
+const xuji = new XujiClient({ baseUrl: "http://127.0.0.1:8787" });
+await xuji.record("lin", "user", "我生日是3月14日");
+const r = await xuji.recall("lin", "我生日是哪天");
+console.log(r.injection);
+```
+
 ## 六动词 API
 
 | 动词 | 说明 |
@@ -63,7 +85,7 @@ cargo build --release -p xuji-mcp
 |---|---|---|
 | **高干扰（公开主基线）** | 70%填充与埋点同槽竞争（朋友过敏/同事地址/旧值回忆/假设句/改主意链），干扰70.03%、同槽不同值25,576个 | 写入1,278秒/783条每秒、条目17,000；召回注入262/280、超预算0；真实LLM 280次调用答对277/280（98.9%）。报告 [eval/REPORT-2026-12-26-high.md](eval/REPORT-2026-12-26-high.md) |
 | 低干扰（对照） | 填充为无关闲聊模板，条目309 | 写入900秒/1,111条每秒；召回278/280、隔离0；真实LLM 299次调用答对275/280（98.2%），1题通道超时。报告 [eval/REPORT-2026-12-26.md](eval/REPORT-2026-12-26.md) |
-| 本仓测试 | `cargo test --workspace` | 58通过0失败（引擎50+六动词7+MCP往返1） |
+| 本仓测试 | `cargo test --workspace` | 60通过0失败（引擎50+六动词7+MCP往返1+HTTP往返2） |
 
 难看的也写：高干扰首跑（修前）LLM仅79/280（28.2%）——第三方事实
 （朋友过敏/公司团建/假设地址）被抽成用户锚点挤爆预算；本轮已修
@@ -77,6 +99,9 @@ cargo build --release -p xuji-mcp
 ```
 crates/xuji-core/   记忆核：引擎 + 六动词 API + JSON 存储
 crates/xuji-mcp/    MCP stdio server
+crates/xuji-http/   HTTP API server（零新依赖 std 实现）
+sdk/typescript/     TypeScript SDK（xuji-memory，零运行时依赖）
+docs/API.md         HTTP 路由与字段表
 docs/EVAL.md        评测方法与基线
 ```
 

@@ -4,3 +4,6 @@ memory/
 .DS_Store
 eval/out/
 eval/out-high/
+node_modules/
+sdk/typescript/dist/
+sdk/typescript/dist-example/

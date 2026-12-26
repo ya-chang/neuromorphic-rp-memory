@@ -1,0 +1,66 @@
+# 絮记 HTTP API
+
+本地服务 `xuji-http` 把六动词暴露为 REST 路由，JSON 进出。
+TypeScript SDK（`sdk/typescript`，包名 `xuji-memory`）封装同一接口。
+
+## 启动
+
+```bash
+cargo run --release -p xuji-http -- --port 8787 --data-dir ./data
+```
+
+| 参数 | 缺省 | 说明 |
+|---|---|---|
+| `--host` | `127.0.0.1` | 绑定地址。非回环地址必须带令牌，否则拒绝启动 |
+| `--port` | `8787` | 端口 |
+| `--data-dir` | 无（内存存储） | JSON 落盘目录（主体目录隔离、原子写） |
+| `--token` | 无 | 访问令牌；也可用环境变量 `XUJI_TOKEN` |
+
+令牌经 `Authorization: Bearer <令牌>` 或 `X-Xuji-Token: <令牌>` 校验；
+`/healthz` 不需令牌。默认只绑回环是刻意的安全默认：记忆数据不出机器，
+要暴露到局域网必须显式加令牌。
+
+## 路由
+
+| 方法与路径 | 请求体 / 参数 | 响应 |
+|---|---|---|
+| `GET /healthz` | — | `{ok, service, version}` |
+| `POST /v1/record` | `{subject, role, text}` | `{subject, extracted, total_entries, raw_messages}` |
+| `POST /v1/recall` | `{subject, query, budget?}` | `{subject, injection, lines[], est_tokens, budget, summaries[]}` |
+| `POST /v1/remember` | `{subject, text, layer?}` | `{subject, entry_id}` |
+| `POST /v1/forget` | `{subject, entry_id}` | `{subject, forgotten}` |
+| `GET /v1/inspect?subject=` | 查询参数 | `{subject, entries[], summaries, raw_messages}` |
+| `POST /v1/export` | `{subject}` | 资产包 `{format:"xuji-export", version, subject, …}` |
+| `POST /v1/import` | `{subject, package}` | `{subject, imported_entries}` |
+
+字段说明：
+
+- `subject`：主体 id（角色/Agent），隔离根，必填，≤128 字。跨主体读取无入口。
+- `role`：`user` / `assistant` 等，必填非空。
+- `text` / `query`：≤100,000 字。
+- `budget`：注入 Token 预算，默认 600，钳制 200–2000。`est_tokens` 为本地估算口径，
+  不是任何 LLM API 的真实 usage。
+- `layer`：`core` / `active`（缺省）/ `ephemeral`，中文名亦可。
+- `entries[]`：`{id, title, content, category, layer, importance, state, src_ids}`；
+  `state` 为 `active` 或 `superseded`（旧值被新值替代，保留可查、不注入）。
+- `import` 覆盖目标主体现有记忆；落点以 `subject` 参数为准，包内 subject 不决定落点。
+
+## 错误
+
+非 2xx 响应体统一为 `{"error": {"code": "...", "message": "..."}}`：
+
+| HTTP | code | 情形 |
+|---|---|---|
+| 400 | `invalid_json` / `missing_field` / `invalid_field` / `bad_request` | 请求体或字段不合法 |
+| 400 | `unsupported_transfer_encoding` | chunked 上传（请用 Content-Length） |
+| 401 | `unauthorized` | 令牌缺失或不正确 |
+| 404 | `not_found` | 未知路由 |
+| 405 | `method_not_allowed` | 方法不对 |
+| 413 | `payload_too_large` | 请求体超过 64MB |
+| 422 | `remember_failed` / `import_failed` | 记忆未入库 / 资产包不合法 |
+
+## 实现边界（如实标注）
+
+零新依赖的 std 实现：HTTP/1.1 子集，Content-Length 请求体、
+`Connection: close` 响应，每连接一线程。不支持 chunked 上传、keep-alive、
+TLS 与压缩——定位是本机/局域网本地服务；要上公网请置于反向代理之后。

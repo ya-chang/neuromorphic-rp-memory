@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "xuji-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "regex",
  "serde",
@@ -260,8 +260,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "xuji-http"
+version = "0.2.0"
+dependencies = [
+ "serde_json",
+ "xuji-core",
+]
+
+[[package]]
 name = "xuji-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",

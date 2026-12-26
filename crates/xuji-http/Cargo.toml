@@ -1,0 +1,11 @@
+[package]
+name = "xuji-http"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "絮记 Xuji HTTP API server：六动词 REST 路由，默认只绑本机回环"
+
+[dependencies]
+xuji-core = { path = "../xuji-core" }
+serde_json = "1"
