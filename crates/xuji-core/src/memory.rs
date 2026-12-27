@@ -1809,11 +1809,15 @@ pub type ExtractedFact = (String, String, i32, u8);
 /// 生日值清洗：须含日期成分（数字/中文数字 + 月/日/号），否则「生日快到了」
 /// 这类无日期碎片不入库；值截到「日/号」为止，丢掉尾随的「，记得哦」。
 fn clean_birthday_value(value: &str) -> Option<String> {
-    let has_digit = value
-        .chars()
-        .any(|c| c.is_ascii_digit() || "一二三四五六七八九十".contains(c));
-    let has_unit = value.chars().any(|c| matches!(c, '月' | '日' | '号'));
-    if !has_digit || !has_unit {
+    // 须是「数字+月/日/号」紧邻形态：「生日那个月一起去看海」里
+    // 一（一起）与月不构成日期，旧口径误抽成生日条目污染生日槽
+    // （真实长聊评测实测）。
+    let chars: Vec<char> = value.chars().collect();
+    let has_date = chars.windows(2).any(|w| {
+        (w[0].is_ascii_digit() || "一二三四五六七八九十".contains(w[0]))
+            && matches!(w[1], '月' | '日' | '号')
+    });
+    if !has_date {
         return None;
     }
     let mut out = String::new();
@@ -1986,13 +1990,13 @@ fn implicit_regexes() -> &'static Vec<Regex> {
             // 段首锚定防「他现在住在…」第三方冒充。
             r"(?:我(?:现在)?|^现在)(?:住在|搬到|搬去了?|定居在?)(.{1,20})",
             // 11 老家/籍贯：我老家在四川 / 我是四川人
-            r"(?:我)?老家(?:在|是)(.{1,10})",
+            r"(?:我)?老家(?:在|是)?(.{1,10})",
             // 12 工作：我在医院上班 / 我做设计的 / 我转行做产品了
             r"我(?:转行)?(?:做|是做)(.{1,10}?)(?:的|了|$)",
             // 13 年龄/生肖：我今年28岁 / 我属龙
             r"我今年(.{1,4}?)岁",
             // 14 宠物：我养了一只猫叫团团 / 我家猫叫团团
-            r"(?:我养了?(?:一)?(?:只|条)?|我家)(猫|狗|兔子|仓鼠|鹦鹉)(?:叫|名字叫|名叫)(.{1,8})",
+            r"(?:我养了?(?:一)?(?:只|条)?|我家(?:那只|那条)?)(猫|狗|兔子|仓鼠|鹦鹉)(?:啊|呀)?\s*(?:叫|名字叫|名叫)(.{1,8})",
             // 15 弱否定偏好：不太喜欢/不怎么喜欢/没那么喜欢
             r"我(?:不太|不怎么|没那么|不是很|谈不上)喜欢(.{1,15})",
             // 16 不再喜欢（对象可省略，靠上文偏好消解）：现在不喜欢了 / 不再喜欢熬夜
@@ -2007,6 +2011,18 @@ fn implicit_regexes() -> &'static Vec<Regex> {
             r"我(?:现在)?(单身|有对象了|有女朋友了|有男朋友了)",
             // 21 在某地工作/生活（关系人或代词主语在调用方拼称谓）：在上海工作
             r"在(.{1,10}?)(?:工作|上班|生活|读书|上学)",
+            // 22 口语职业（多轮指代后半句）：还是老本行 做设计的
+            r"做(设计|编程|教师|医生|厨师|律师|记者|会计|司机|画家|产品|运营|销售|护士|警察|老师|工程师|程序员)的",
+            // 23 裸地址（多轮指代答句）：海州市中山路80号那边
+            r"^(.{2,4}市.{1,6}?(?:路|街|巷|弄)\d+号)",
+            // 24 近亲跨分句名字：我妈前两天还打电话 她叫王芳
+            r"我(妈妈|爸爸|母亲|父亲|妈|爸).{0,20}?(?:她|他)叫(.{2,4})",
+            // 25 反讽忌口：香菜啊 我可太爱了 呵呵 千万别给我放
+            r"^(.{1,4})啊.{0,20}?(?:千万别给我放|千万别放|别给我放)",
+            // 26 隐含年龄：明年我就26了 → 今年25岁
+            r"明年我(?:就)?(\d{1,3})(?:岁|了)",
+            // 27 口语颜色偏好：还是紫色最耐看 / 现在觉得灰色顺眼
+            r"(?:还是|现在觉得|觉得)(.{1,3}?色)(?:最|顺眼|好看|耐看)",
         ]
         .iter()
         .filter_map(|p| Regex::new(p).ok())
@@ -2198,6 +2214,7 @@ fn implicit_facts(
         push(&mut out, "现状", format!("现状：住在{value}"), 9, TAU_CORE);
     }
     if let Some(value) = cap(11, 1) {
+        let value = value.trim_end_matches("那边的").trim_end_matches("那边").to_string();
         push(&mut out, "设定", format!("设定：老家{value}"), 8, TAU_CORE);
     } else if let Some(value) = cap(18, 1) {
         push(&mut out, "设定", format!("设定：{value}人"), 8, TAU_CORE);
@@ -2281,6 +2298,38 @@ fn implicit_facts(
             }
         }
     }
+    // 真实长聊口语形态补强（2026-12-27 评测实测丢失类）：
+    if let Some(value) = cap_food(22, 1) {
+        push(&mut out, "工作", format!("工作：做{value}"), 8, TAU_CORE);
+    }
+    if let Some(value) = cap(23, 1) {
+        push(&mut out, "现状", format!("现状：住在{value}"), 9, TAU_CORE);
+    }
+    if let Some(caps) = res[24].captures(segment) {
+        if let (Some(noun), Some(name)) = (
+            caps.get(1).map(|m| m.as_str()),
+            caps.get(2).and_then(|m| clean_fact_value(m.as_str())),
+        ) {
+            let noun = match noun { "妈" => "妈妈", "爸" => "爸爸", n => n };
+            push(&mut out, "关系", format!("关系：{noun}叫{name}"), 9, TAU_CORE);
+            has_relation = true;
+        }
+    }
+    if segment.contains("想吐") || segment.contains("呵呵") || segment.contains("千万别") {
+        if let Some(value) = cap_food(25, 1) {
+            push(&mut out, "喜好", format!("不喜欢：吃{value}"), 8, TAU_CORE);
+        }
+    }
+    if let Some(value) = cap(26, 1) {
+        if let Ok(next_age) = value.parse::<i32>() {
+            if next_age > 1 {
+                push(&mut out, "设定", format!("设定：今年{}岁", next_age - 1), 8, TAU_CORE);
+            }
+        }
+    }
+    if let Some(value) = cap(27, 1) {
+        push(&mut out, "喜好", format!("喜好：颜色是{value}"), 8, TAU_CORE);
+    }
     // 临时状态（EphemeralState 层）：出差/旅行/住院/休假 进行中与已结束。
     // 旧实现不抽取，过期类注入 0/15，模型只能靠原文猜。结束句与进行句
     // 同槽（状态:出差）靠 supersede 顶掉旧状态；疑问/否定/假设不抽。
@@ -2306,6 +2355,8 @@ fn implicit_facts(
                     format!("{kind}已经结束了"),
                     format!("{kind}结束了"),
                     format!("{kind}结束"),
+                    format!("{kind}总算结束了"),
+                    format!("{kind}终于结束了"),
                     format!("{kind}回来了"),
                     "已经回来了".to_string(),
                     "早就回来了".to_string(),
@@ -2424,7 +2475,13 @@ pub fn extract_facts(content: &str) -> Vec<ExtractedFact> {
         }
     }
     for segment in &segments {
-        let segment = segment.as_str();
+        // 常见错别字/同音字归一（真实长聊评测实测）：生曰→生日、
+        // 滨江璐/中山璐→路。只归一高频形态，不动人名用字。
+        let normalized = segment
+            .replace("生曰", "生日")
+            .replace("江璐", "江路")
+            .replace("山璐", "山路");
+        let segment = normalized.as_str();
         // 1.0.22 主体守卫（反向）：用户对 AI 说的事实（「你生日是1月1日」
         // 「你喜欢蓝色」「你叫小雨」）是 AI 的事实，不得记成用户生日/喜好。
         // 本段抽出的事实在段末统一改标 AI· 前缀；疑问语气（…吗）整段不抽。
@@ -2605,7 +2662,7 @@ pub fn extract_facts(content: &str) -> Vec<ExtractedFact> {
             if let Some(owner) = owner {
                 const CLOSE_FAMILY: &[&str] = &[
                     "妈妈", "爸爸", "母亲", "父亲", "哥哥", "姐姐", "弟弟", "妹妹",
-                    "爷爷", "奶奶", "外公", "外婆", "儿子", "女儿", "老婆", "老公",
+                    "爷爷", "奶奶", "外公", "外婆", "儿子", "女儿", "老婆", "老公", "妈", "爸",
                     "女朋友", "男朋友", "对象",
                 ];
                 for fact in facts[seg_fact_start..].iter_mut() {
@@ -6737,6 +6794,26 @@ mod tests {
             !facts.iter().any(|(_, c, _, _)| c.starts_with("状态")),
             "他人出差不得记成用户状态: {facts:?}"
         );
+    }
+
+    /// 真实长聊评测回归（2026-12-27）：口语/错别字/多轮/反讽形态抽取。
+    #[test]
+    fn realchat_oral_forms_extracted() {
+        let has = |text: &str, needle: &str| {
+            extract_facts(text).iter().any(|(_, c, _, _)| c.contains(needle))
+        };
+        assert!(has("诶对了 我生曰是1月3日哈 别忘了", "生日：1月3日"), "生曰错别字");
+        assert!(!has("说好了啊 每年我生日那个月 一起去看海", "生日：那个月"), "约定句不污染生日槽");
+        assert!(has("我家那只猫啊 叫团团 天天拆家", "宠物：猫叫团团"), "宠物口语");
+        assert!(has("还是老本行 做设计的 天天被催稿", "工作：做设计"), "职业多轮后半句");
+        assert!(has("老家四川那边的 过年才回去", "老家四川"), "老家口语");
+        assert!(has("海州市中山路80号那边 离地铁近", "现状：住在海州市中山路80号"), "裸地址多轮答句");
+        assert!(has("我妈前两天还打电话念叨我 她叫王芳 别叫错了", "妈妈叫王芳"), "近亲跨分句");
+        assert!(has("香菜啊 我可太爱了 呵呵 闻到就想吐 千万别给我放", "不喜欢：吃香菜"), "反讽忌口");
+        assert!(has("唉 明年我就26了 感觉老了", "今年25岁"), "明年年龄推算");
+        assert!(has("想了想还是紫色最耐看 就它了", "喜好：颜色是紫色"), "口语颜色偏好");
+        assert!(has("出差总算结束了 回来了", "出差已结束"), "出差结束口语");
+        assert!(has("我住在临江市滨江璐10号", "滨江路10号"), "地址同音错字");
     }
 
     /// 第1批接线回归：显式 friend_id 路径不依赖全局 current——

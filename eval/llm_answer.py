@@ -65,11 +65,15 @@ def main() -> int:
     done = set()
     ans_path = Path(args.answers)
     if ans_path.exists():
+        # prune 无回答行（通道失败/被杀留下的），续跑时重答不留重复行
+        kept = []
         for line in ans_path.read_text().splitlines():
             if line.strip():
                 r = json.loads(line)
                 if r.get("answer") is not None:
                     done.add((r["subject"], r["q_index"]))
+                    kept.append(line)
+        ans_path.write_text("\n".join(kept) + ("\n" if kept else ""))
 
     calls = ok = fail = 0
     consec_fail = 0
@@ -81,7 +85,8 @@ def main() -> int:
             model = MODELS[idx % len(MODELS)]
             record = {
                 "subject": row["subject"], "q_index": row["q_index"],
-                "category": row["category"], "question": row["question"],
+                "category": row["category"], "difficulty": row.get("difficulty"),
+                "question": row["question"],
                 "expect": row.get("expect", []), "expect_any": row.get("expect_any", []),
                 "forbid": row.get("forbid", []),
                 "injection": row["injection"], "est_tokens": row["est_tokens"],

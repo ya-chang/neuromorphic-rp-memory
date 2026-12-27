@@ -1,0 +1,116 @@
+{
+  "noise_mix": {
+    "AI口语": {
+      "msgs": 4986,
+      "ratio": 0.04986
+    },
+    "反讽玩笑": {
+      "msgs": 4997,
+      "ratio": 0.04997
+    },
+    "口语闲聊": {
+      "msgs": 34899,
+      "ratio": 0.34899
+    },
+    "多轮指代碎片": {
+      "msgs": 4966,
+      "ratio": 0.04966
+    },
+    "情绪噪声": {
+      "msgs": 14910,
+      "ratio": 0.1491
+    },
+    "第三方事实": {
+      "msgs": 10089,
+      "ratio": 0.10089
+    },
+    "错别字无标点": {
+      "msgs": 10037,
+      "ratio": 0.10037
+    },
+    "长句嵌套": {
+      "msgs": 10079,
+      "ratio": 0.10079
+    },
+    "隐含相对时间": {
+      "msgs": 5037,
+      "ratio": 0.05037
+    }
+  },
+  "recall": {
+    "by_category": {
+      "AI自述": {
+        "ok": 20,
+        "total": 20
+      },
+      "事实": {
+        "ok": 120,
+        "total": 130
+      },
+      "冲突": {
+        "ok": 49,
+        "total": 50
+      },
+      "约定": {
+        "ok": 30,
+        "total": 30
+      },
+      "过期": {
+        "ok": 0,
+        "total": 10
+      },
+      "隔离": {
+        "ok": 33,
+        "total": 40
+      }
+    },
+    "by_difficulty": {
+      "反讽": {
+        "ok": 30,
+        "total": 30
+      },
+      "口语变形": {
+        "ok": 89,
+        "total": 100
+      },
+      "多轮指代": {
+        "ok": 60,
+        "total": 60
+      },
+      "直述": {
+        "ok": 20,
+        "total": 20
+      },
+      "长句嵌套": {
+        "ok": 33,
+        "total": 40
+      },
+      "隐含推算": {
+        "ok": 20,
+        "total": 30
+      }
+    },
+    "est_tokens_max": 600,
+    "est_tokens_p50": 590,
+    "injection_ok": 252,
+    "injection_ok_rate": 0.9,
+    "isolation_leak": 7,
+    "over_budget": 0,
+    "questions": 280,
+    "secs": 0.166694993
+  },
+  "scale": {
+    "messages_per_subject": 10000,
+    "note": "真实长聊口径 10 万条中文对话消息（合成但按真人长聊形态生成，固定种子）；与百万条两版规模不同",
+    "subjects": 10,
+    "total_messages": 100000
+  },
+  "write": {
+    "entries_total": 2174,
+    "export_json_bytes_total": 1157784,
+    "extracted_entries_delta_sum": 2194,
+    "msgs_per_sec": 3902.7823438905602,
+    "secs": 25.622745823,
+    "superseded_total": 30
+  }
+}

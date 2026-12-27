@@ -1,0 +1,30 @@
+[20/280] calls=20 ok=20 fail=0
+STOP channel rate-limited/failing: calls=52 ok=34 fail=3
+[40/280] calls=5 ok=4 fail=0
+[60/280] calls=25 ok=23 fail=0
+[80/280] calls=45 ok=43 fail=0
+[100/280] calls=65 ok=62 fail=0
+[120/280] calls=85 ok=81 fail=0
+[140/280] calls=105 ok=99 fail=0
+STOP channel rate-limited/failing: calls=124 ok=108 fail=1
+[10/131] calls=10 ok=5
+STOP free channel HTTP 402 calls=13 ok=5
+STOP free channel HTTP 429 calls=1 ok=0
+STOP free channel HTTP 429 calls=2 ok=1
+STOP free channel HTTP 429 calls=1 ok=0
+STOP free channel HTTP 402 calls=2 ok=1
+STOP free channel HTTP 402 calls=1 ok=0
+STOP free channel HTTP 429 calls=5 ok=2
+STOP free channel HTTP 429 calls=1 ok=0
+[10/117] calls=10 ok=10
+[20/117] calls=20 ok=20
+[30/117] calls=30 ok=30
+[40/117] calls=40 ok=40
+[50/117] calls=50 ok=49
+[60/117] calls=60 ok=59
+[70/117] calls=70 ok=69
+[80/117] calls=80 ok=78
+[90/117] calls=90 ok=88
+[100/117] calls=100 ok=98
+[110/117] calls=110 ok=108
+{"calls": 117, "ok": 115, "todo": 117}

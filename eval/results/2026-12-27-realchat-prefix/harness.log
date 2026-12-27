@@ -1,0 +1,13 @@
+   Compiling xuji-core v0.3.0 (/home/hatch/workspace/xuji-memory/crates/xuji-core)
+    Finished `release` profile [optimized] target(s) in 3.42s
+     Running `target/release/examples/eval_realchat 10 10000 eval/out-realchat-prefix`
+[write] subject-0 done, elapsed 2.7s
+[write] subject-1 done, elapsed 5.4s
+[write] subject-2 done, elapsed 8.0s
+[write] subject-3 done, elapsed 10.6s
+[write] subject-4 done, elapsed 13.1s
+[write] subject-5 done, elapsed 15.7s
+[write] subject-6 done, elapsed 18.1s
+[write] subject-7 done, elapsed 21.0s
+[write] subject-8 done, elapsed 23.5s
+[write] subject-9 done, elapsed 26.1s
