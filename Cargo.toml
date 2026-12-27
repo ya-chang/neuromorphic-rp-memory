@@ -6,4 +6,4 @@ members = ["crates/xuji-core", "crates/xuji-mcp", "crates/xuji-http"]
 version = "0.3.1"
 edition = "2021"
 license = "Apache-2.0"
-repository = "https://github.com/ya-chang/xuji"
+repository = "https://github.com/yac0v0/xuji"

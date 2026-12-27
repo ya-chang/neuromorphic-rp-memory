@@ -57,4 +57,4 @@
 前身是 2026-12-05 的 NMAFC Python 原型，后在絮语（Xuyu）移动端以 Rust
 重写长期实测，2026-12-26 起以絮记独立产品在此仓继续，旧 Python 内容
 已废除（历史提交保留）。2026-12-27 已改名为 `xuji`
-（https://github.com/ya-chang/xuji），旧链接由 GitHub 自动跳转。
+（https://github.com/yac0v0/xuji），旧链接由 GitHub 自动跳转。
