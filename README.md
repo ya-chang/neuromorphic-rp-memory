@@ -112,11 +112,16 @@ crates/xuji-core/   记忆核：引擎 + 六动词 API + JSON 存储
 crates/xuji-mcp/    MCP stdio server
 crates/xuji-http/   HTTP API server + 内置管理台（零新依赖 std 实现）
 sdk/typescript/     TypeScript SDK（xuji-memory，零运行时依赖）
+examples/           三个接入示例：companion-app / agent-mcp / tavern（均可真跑）
+docs/index.html     文档站首页（GitHub Pages）
+docs/QUICKSTART.md  快速开始（MCP / HTTP+SDK / Rust 嵌核三路）
+docs/ARCHITECTURE.md 架构：六动词 / 三层衰减 / 标题卡装配 / 主体隔离
 docs/API.md         HTTP 路由与字段表
-docs/EVAL.md        评测方法与基线
+docs/EVAL.md        评测方法与三口径基线
+docs/FAQ.md         常见问题（与 Mem0/OpenViking 区别、数据与许可证）
 ```
 
-本仓前身是 NMAFC 的 Python 原型（neuromorphic-rp-memory，2026-12-05），后在絮语（Xuyu）移动端以 Rust 重写并长期实测；2026-12-26 起以絮记独立产品在此仓继续，旧 Python 内容已废除（历史提交保留）。絮语双端以依赖方式接入本核。
+本仓前身是 NMAFC 的 Python 原型（neuromorphic-rp-memory，2026-12-05），后在絮语（Xuyu）移动端以 Rust 重写并长期实测；2026-12-26 起以絮记独立产品在此仓继续，旧 Python 内容已废除（历史提交保留）。絮语双端以依赖方式接入本核。仓库改名 `xuji` 已备好待执行，改名后旧链接由 GitHub 自动跳转。
 
 ## 许可证
 

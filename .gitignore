@@ -4,6 +4,10 @@ memory/
 .DS_Store
 eval/out/
 eval/out-high/
+eval/out-realchat/
+eval/out-realchat-prefix/
 node_modules/
 sdk/typescript/dist/
 sdk/typescript/dist-example/
+data/
+examples/agent-mcp/data/

@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>絮记 Xuji — 本地文本记忆引擎</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
+         background:#f7f8f9; color:#1d2733; line-height:1.65; }
+  header { background:#fff; border-bottom:1px solid #e3e8ec; }
+  .wrap { max-width:880px; margin:0 auto; padding:0 20px; }
+  header .wrap { display:flex; align-items:center; gap:24px; height:56px; }
+  .logo { font-size:19px; font-weight:700; color:#476b9c; }
+  nav a { color:#4a5a68; text-decoration:none; margin-right:18px; font-size:14px; }
+  nav a:hover { color:#476b9c; }
+  main .wrap { padding-top:44px; padding-bottom:64px; }
+  h1 { font-size:30px; margin:0 0 10px; }
+  .sub { font-size:16px; color:#4a5a68; margin:0 0 28px; max-width:640px; }
+  h2 { font-size:20px; margin:40px 0 12px; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:12px; }
+  .card { background:#fff; border:1px solid #e3e8ec; border-radius:10px; padding:16px; }
+  .card b { color:#476b9c; display:block; margin-bottom:6px; }
+  .card p { margin:0; font-size:14px; color:#4a5a68; }
+  pre { background:#fff; border:1px solid #e3e8ec; border-radius:10px; padding:16px;
+        overflow-x:auto; font-size:13.5px; line-height:1.55; }
+  code { font-family:ui-monospace,Menlo,Consolas,monospace; }
+  table { width:100%; border-collapse:collapse; background:#fff; font-size:14px;
+          border:1px solid #e3e8ec; border-radius:10px; overflow:hidden; }
+  th,td { text-align:left; padding:10px 14px; border-bottom:1px solid #edf1f4; }
+  th { color:#476b9c; background:#fbfcfd; }
+  tr:last-child td { border-bottom:none; }
+  .note { font-size:13px; color:#7a8a97; }
+  footer { border-top:1px solid #e3e8ec; background:#fff; }
+  footer .wrap { padding:20px; font-size:13px; color:#7a8a97; }
+  a { color:#476b9c; }
+</style>
+</head>
+<body>
+<header><div class="wrap">
+  <span class="logo">絮记 Xuji</span>
+  <nav>
+    <a href="QUICKSTART.md">快速开始</a>
+    <a href="ARCHITECTURE.md">架构</a>
+    <a href="API.md">API</a>
+    <a href="EVAL.md">评测</a>
+    <a href="FAQ.md">FAQ</a>
+  </nav>
+</div></header>
+<main><div class="wrap">
+  <h1>给 AI 角色和 Agent 的本地文本记忆引擎</h1>
+  <p class="sub">对话文本进来，本地零 Token 抽取成结构化记忆；下一轮按 600 Token
+  预算装配注入。按主体严格隔离，记忆可读、可改、可删、可溯源。
+  只做文本记忆——长对话里记住人，是它唯一的核心场景。</p>
+
+  <div class="cards">
+    <div class="card"><b>本地优先</b><p>数据不出机器，无账号、无云依赖，Rust 核可静态链接进桌面和移动 App。</p></div>
+    <div class="card"><b>写入零 Token</b><p>抽取、去重、冲突判定、摘要默认全本地规则完成，不调 LLM。</p></div>
+    <div class="card"><b>预算装配</b><p>注入硬上限默认 600 Token，标题卡先行、命中展开；聊一百万条，注入量不涨。</p></div>
+    <div class="card"><b>隔离与可控</b><p>跨主体读取在 API 层不存在入口；旧值被新值替代后保留可查、不再注入。</p></div>
+  </div>
+
+  <h2>三条接入路</h2>
+  <pre><code># Agent：MCP stdio server，六个工具零代码接入
+cargo build --release -p xuji-mcp
+
+# App / 服务端：HTTP API + TypeScript SDK + 内置管理台
+cargo run --release -p xuji-http -- --port 8787 --data-dir ./data
+# 浏览器打开 http://127.0.0.1:8787/ 即管理台
+
+# Rust 嵌核
+let x = Xuji::with_json_dir("./data");
+x.record("lin", "user", "我生日是3月14日，我最喜欢的颜色是粉色");
+let r = x.recall("lin", "还记得我生日吗", None); // r.injection 拼进 system prompt</code></pre>
+  <p class="note">完整示例：<a href="../examples/companion-app/">陪伴 App 多角色隔离</a> ·
+  <a href="../examples/agent-mcp/">Agent 经 MCP</a> ·
+  <a href="../examples/tavern/">酒馆角色卡 + 注入</a></p>
+
+  <h2>管理台</h2>
+  <p>记忆检查器内置于 xuji-http，单文件嵌入二进制、零构建：主体切换、条目列表
+  （标题卡/层级/权重/状态/来源原文）、钉住编辑删除、对话录入看实时抽取、
+  注入预览带预算条与逐行溯源账、导出导入。下图为界面结构示意，
+  真实截图见仓库 docs/screenshots/。</p>
+  <svg viewBox="0 0 840 300" width="100%" role="img" aria-label="管理台界面结构示意"
+       style="background:#fff;border:1px solid #e3e8ec;border-radius:10px">
+    <rect x="0" y="0" width="840" height="44" fill="#fbfcfd"/>
+    <text x="20" y="28" font-size="15" font-weight="700" fill="#476b9c">絮记 · 记忆检查器</text>
+    <rect x="620" y="10" width="200" height="24" rx="8" fill="#fff" stroke="#d5dde3"/>
+    <text x="632" y="27" font-size="12" fill="#7a8a97">主体 lin</text>
+    <g font-size="12.5" fill="#4a5a68">
+      <rect x="20" y="60" width="520" height="34" rx="10" fill="#fff" stroke="#e3e8ec"/>
+      <text x="36" y="82">生日：3月14日　核心锚点 · active</text>
+      <rect x="20" y="102" width="520" height="34" rx="10" fill="#fff" stroke="#e3e8ec"/>
+      <text x="36" y="124">健康：对芒果过敏　核心锚点 · active</text>
+      <rect x="20" y="144" width="520" height="34" rx="10" fill="#fff" stroke="#e3e8ec"/>
+      <text x="36" y="166" fill="#9aa9b5">住址：旧址　已被新值替代 superseded</text>
+      <rect x="20" y="186" width="520" height="34" rx="10" fill="#fff" stroke="#e3e8ec"/>
+      <text x="36" y="208">住址：海州市中山路88号　核心锚点 · active</text>
+    </g>
+    <rect x="560" y="60" width="260" height="160" rx="10" fill="#fbfcfd" stroke="#e3e8ec"/>
+    <text x="576" y="86" font-size="13" font-weight="700" fill="#476b9c">注入预览</text>
+    <rect x="576" y="98" width="228" height="8" rx="4" fill="#e3e8ec"/>
+    <rect x="576" y="98" width="60" height="8" rx="4" fill="#476b9c"/>
+    <text x="576" y="126" font-size="12" fill="#4a5a68">40 / 600 Token</text>
+    <text x="576" y="150" font-size="12" fill="#4a5a68">逐行溯源账 · 标题卡先行</text>
+    <text x="576" y="172" font-size="12" fill="#4a5a68">命中展开全文（至多 3 条）</text>
+    <text x="20" y="252" font-size="12" fill="#7a8a97">对话录入 → 新抽取条目高亮 · 导出/导入资产包 · 与 API 同令牌鉴权</text>
+  </svg>
+
+  <h2>评测（全公开，含难看数字）</h2>
+  <table>
+    <tr><th>口径</th><th>数据</th><th>真实 LLM 结果</th></tr>
+    <tr><td>真实长聊（发布主基线）</td><td>10 万条口语形态对话：错别字/长句嵌套/隐含/多轮指代/反讽</td><td>修前 30.0% → 修后 <b>95.0%</b>（266/280）</td></tr>
+    <tr><td>高干扰百万条</td><td>一百万条，70% 填充与埋点同槽竞争</td><td>修前 28.2% → 修后 <b>98.9%</b>（277/280）</td></tr>
+    <tr><td>低干扰（对照）</td><td>一百万条，填充为无关闲聊</td><td><b>98.2%</b>（275/280）</td></tr>
+  </table>
+  <p class="note">「百万测试」指一百万条中文对话消息，不是 100 万 Token。
+  方法、逐题原始记录与归因见 <a href="EVAL.md">EVAL.md</a> 与仓库 eval/。
+  mock 不算测试，合成与真实口径分开标注。</p>
+
+  <h2>许可证</h2>
+  <p>核心 Apache-2.0。Pro 功能（管理台高级治理、同步、企业授权）闭源，规划中。</p>
+</div></main>
+<footer><div class="wrap">絮记 Xuji · 技术名 NMAFC · 前身为絮语（Xuyu）的记忆模块，2026-12-26 起独立产品。</div></footer>
+</body>
+</html>
