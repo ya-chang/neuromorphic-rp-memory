@@ -3,8 +3,9 @@
 絮记 Xuji 文本记忆引擎的 TypeScript SDK，封装本地 `xuji-http` 服务的六动词
 REST API。零运行时依赖（全局 fetch，Node >= 18 / 现代浏览器）。
 
-> npm 尚未发布（等维护者确认）。当前从仓库内使用：`npm install` 后 `npm run build`，
-> 或以本地路径依赖引用本目录。
+```bash
+npm install xuji-memory
+```
 
 ## 快速开始
 

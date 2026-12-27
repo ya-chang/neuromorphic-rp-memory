@@ -1,0 +1,120 @@
+{
+  "noise_mix": {
+    "AI口语": {
+      "msgs": 50196,
+      "ratio": 0.050196
+    },
+    "反讽玩笑": {
+      "msgs": 49817,
+      "ratio": 0.049817
+    },
+    "口语闲聊": {
+      "msgs": 349322,
+      "ratio": 0.349322
+    },
+    "多轮指代碎片": {
+      "msgs": 50165,
+      "ratio": 0.050165
+    },
+    "情绪噪声": {
+      "msgs": 149987,
+      "ratio": 0.149987
+    },
+    "第三方事实": {
+      "msgs": 99701,
+      "ratio": 0.099701
+    },
+    "错别字无标点": {
+      "msgs": 99961,
+      "ratio": 0.099961
+    },
+    "长句嵌套": {
+      "msgs": 100255,
+      "ratio": 0.100255
+    },
+    "隐含相对时间": {
+      "msgs": 50356,
+      "ratio": 0.050356
+    }
+  },
+  "recall": {
+    "by_category": {
+      "AI自述": {
+        "ok": 20,
+        "total": 20
+      },
+      "事实": {
+        "ok": 120,
+        "total": 130
+      },
+      "冲突": {
+        "ok": 49,
+        "total": 50
+      },
+      "约定": {
+        "ok": 30,
+        "total": 30
+      },
+      "过期": {
+        "ok": 0,
+        "total": 10
+      },
+      "隔离": {
+        "ok": 31,
+        "total": 40
+      }
+    },
+    "by_difficulty": {
+      "反讽": {
+        "ok": 30,
+        "total": 30
+      },
+      "口语变形": {
+        "ok": 87,
+        "total": 100
+      },
+      "多轮指代": {
+        "ok": 60,
+        "total": 60
+      },
+      "直述": {
+        "ok": 20,
+        "total": 20
+      },
+      "长句嵌套": {
+        "ok": 33,
+        "total": 40
+      },
+      "隐含推算": {
+        "ok": 20,
+        "total": 30
+      }
+    },
+    "est_tokens_max": 600,
+    "est_tokens_p50": 596,
+    "injection_ok": 250,
+    "injection_ok_rate": 0.8928571428571429,
+    "isolation_leak": 9,
+    "over_budget": 0,
+    "questions": 280,
+    "secs": 0.311828236
+  },
+  "scale": {
+    "engine_version": "0.3.1",
+    "filler_messages": 999760,
+    "messages_per_subject": 100000,
+    "note": "真实长聊口径 1000000 条中文对话消息含埋点（合成但按真人长聊形态生成，固定种子）",
+    "plant_messages": 240,
+    "seed": "0x5eed_2026_1227 + subject_index * 104729 (LCG)",
+    "subjects": 10,
+    "total_messages": 1000000
+  },
+  "write": {
+    "entries_total": 3666,
+    "export_json_bytes_total": 2424366,
+    "extracted_entries_delta_sum": 3686,
+    "msgs_per_sec": 2708.322459464926,
+    "secs": 369.232251686,
+    "superseded_total": 30
+  }
+}

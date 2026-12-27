@@ -1,1 +1,50 @@
-{"description":"絮记 Xuji 文本记忆引擎 TypeScript SDK：本地 HTTP API 六动词封装，零运行时依赖","devDependencies":{"@types/node":"^26.6.12","typescript":"^5.6.0"},"engines":{"node":">=18"},"exports":{".":{"import":"./dist/index.js","types":"./dist/index.d.ts"}},"files":["dist","README.md"],"license":"Apache-2.0","main":"./dist/index.js","name":"xuji-memory","repository":{"directory":"sdk/typescript","type":"git","url":"https://github.com/yac0v0/xuji.git"},"scripts":{"build":"tsc -p tsconfig.json","example":"npm run build && node dist-example/quickstart.js","typecheck":"tsc -p tsconfig.json --noEmit"},"type":"module","types":"./dist/index.d.ts","version":"0.3.1"}
+{
+  "name": "xuji-memory",
+  "version": "0.3.1",
+  "description": "絮记 Xuji 文本记忆引擎 TypeScript SDK：本地 HTTP API 六动词封装，零运行时依赖",
+  "keywords": [
+    "xuji",
+    "memory",
+    "ai-memory",
+    "llm",
+    "agent",
+    "typescript",
+    "sdk",
+    "絮记"
+  ],
+  "homepage": "https://github.com/yac0v0/xuji#readme",
+  "repository": {
+    "directory": "sdk/typescript",
+    "type": "git",
+    "url": "https://github.com/yac0v0/xuji.git"
+  },
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "example": "npm run build && node dist-example/quickstart.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^5.6.0"
+  }
+}

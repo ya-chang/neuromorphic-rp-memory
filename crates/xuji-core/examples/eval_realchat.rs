@@ -3,8 +3,9 @@
 //! 均为口语化形态——语气词/省略/倒装/半截话、错别字同音字、长句嵌套、
 //! 隐含事实、多轮指代、反讽、情绪噪声；各类占比量化入报告。
 //!
-//! 口径：10 主体 × 1 万条 = 10 万条中文对话消息（真实长聊口径先跑 10 万，
-//! 与百万条两版规模不同，报告明说）。写入全经 record；召回预算 600；
+//! 口径：默认 10 主体 × 10 万条 = 100 万条中文对话消息（含埋点，填充 =
+//! 总数 - 埋点数，精确计数；2026-12-27 先跑过 10 主体 × 1 万条 = 10 万条
+//! 同形态基线，可传参复现）。写入全经 record；召回预算 600；
 //! 题目带 category（事实/冲突/约定/过期/AI自述/隔离）与 difficulty
 //! （直述/口语变形/隐含推算/多轮指代/反讽）双标签，导出供 LLM 答题。
 //!
@@ -224,8 +225,8 @@ fn filler(rng: &mut Lcg) -> (&'static str, String, &'static str) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let n_subjects: usize = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(10);
-    let per: usize = args.get(2).and_then(|a| a.parse().ok()).unwrap_or(10_000);
-    let out_dir = args.get(3).cloned().unwrap_or_else(|| "eval/out-realchat".into());
+    let per: usize = args.get(2).and_then(|a| a.parse().ok()).unwrap_or(100_000);
+    let out_dir = args.get(3).cloned().unwrap_or_else(|| "eval/out-realchat-1m".into());
     std::fs::create_dir_all(&out_dir).unwrap();
 
     let x = Xuji::in_memory();
@@ -238,7 +239,9 @@ fn main() {
         let mut plants = plants(i);
         plants.sort_by(|a, b| a.at_frac.partial_cmp(&b.at_frac).unwrap());
         let mut pi = 0usize;
-        for n in 0..per {
+        // 精确计数：每主体总消息 = per（含埋点），填充 = per - 埋点数
+        let filler_n = per.saturating_sub(plants.len());
+        for n in 0..filler_n {
             while pi < plants.len() && (n as f64) >= plants[pi].at_frac * per as f64 {
                 total_extracted += x.record(&subject, plants[pi].role, &plants[pi].text).extracted;
                 pi += 1;
@@ -248,7 +251,7 @@ fn main() {
             total_extracted += x.record(&subject, role, &text).extracted;
         }
         while pi < plants.len() {
-            x.record(&subject, plants[pi].role, &plants[pi].text);
+            total_extracted += x.record(&subject, plants[pi].role, &plants[pi].text).extracted;
             pi += 1;
         }
         eprintln!("[write] {subject} done, elapsed {:.1}s", t0.elapsed().as_secs_f64());
@@ -308,7 +311,11 @@ fn main() {
 
     let report = serde_json::json!({
         "scale": {"subjects": n_subjects, "messages_per_subject": per, "total_messages": total_msgs,
-                  "note": "真实长聊口径 10 万条中文对话消息（合成但按真人长聊形态生成，固定种子）；与百万条两版规模不同"},
+                  "filler_messages": noise.values().sum::<usize>(),
+                  "plant_messages": total_msgs - noise.values().sum::<usize>(),
+                  "seed": "0x5eed_2026_1227 + subject_index * 104729 (LCG)",
+                  "engine_version": env!("CARGO_PKG_VERSION"),
+                  "note": format!("真实长聊口径 {} 条中文对话消息含埋点（合成但按真人长聊形态生成，固定种子）", total_msgs)},
         "noise_mix": noise.iter().map(|(k, v)| (k.to_string(), serde_json::json!({
             "msgs": v, "ratio": *v as f64 / total_msgs as f64}))).collect::<BTreeMap<_, _>>(),
         "write": {"secs": write_secs, "msgs_per_sec": total_msgs as f64 / write_secs,

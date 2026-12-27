@@ -15,6 +15,13 @@ cargo run --release --example eval_million -p xuji-core -- 10 100000 eval/out
 # 阶段 3：真实 LLM 答题（串行控速、模型轮换、断点续跑）
 python3 eval/llm_answer.py --interval 2
 # 产出 eval/out/answers.jsonl（每题原始记录：注入全文/模型/通道/usage/回答/判定）
+
+# 真实形态主基线（发布口径）：10 主体 × 10 万条 = 100 万条口语形态对话
+cargo run --release --example eval_realchat -p xuji-core -- 10 100000 eval/out-realchat-1m
+# 答题优先免费通道（中转 403 不硬试，探针 1 次失败即全免费）
+python3 eval/llm_answer_free.py --channel ovh-free --interval 4 \
+  --questions eval/out-realchat-1m/questions.json --answers eval/out-realchat-1m/answers.jsonl
+# 报告 eval/REPORT-2026-12-27-realchat-1m.md，证据 eval/results/2026-12-27-realchat-1m/
 ```
 
 ## 数据生成
