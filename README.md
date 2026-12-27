@@ -4,6 +4,8 @@
 
 只做文本记忆。不做多模态、不做文档 RAG、不做向量数据库——长对话里记住人，是它唯一的核心场景。
 
+文档站：https://ya-chang.github.io/xuji/ ｜ 仓库：https://github.com/ya-chang/xuji
+
 ## 为什么
 
 现有记忆产品要么上云（数据不在你手里、按量收费），要么重（embedding+VLM、嵌不进手机），要么是框架（接入等于换架构）。絮记把四件事一起给：
@@ -121,7 +123,7 @@ docs/EVAL.md        评测方法与三口径基线
 docs/FAQ.md         常见问题（与 Mem0/OpenViking 区别、数据与许可证）
 ```
 
-本仓前身是 NMAFC 的 Python 原型（neuromorphic-rp-memory，2026-12-05），后在絮语（Xuyu）移动端以 Rust 重写并长期实测；2026-12-26 起以絮记独立产品在此仓继续，旧 Python 内容已废除（历史提交保留）。絮语双端以依赖方式接入本核。仓库改名 `xuji` 已备好待执行，改名后旧链接由 GitHub 自动跳转。
+本仓前身是 NMAFC 的 Python 原型（neuromorphic-rp-memory，2026-12-05），后在絮语（Xuyu）移动端以 Rust 重写并长期实测；2026-12-26 起以絮记独立产品在此仓继续，旧 Python 内容已废除（历史提交保留）。絮语双端以依赖方式接入本核。仓库已于 2026-12-27 改名为 `xuji`，旧链接由 GitHub 自动跳转。
 
 ## 许可证
 
