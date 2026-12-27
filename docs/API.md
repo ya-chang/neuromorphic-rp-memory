@@ -24,6 +24,7 @@ cargo run --release -p xuji-http -- --port 8787 --data-dir ./data
 
 | 方法与路径 | 请求体 / 参数 | 响应 |
 |---|---|---|
+| `GET /` 或 `GET /inspector` | — | 管理台单文件页（HTML，嵌入二进制；数据经下方 API 读取，同令牌鉴权） |
 | `GET /healthz` | — | `{ok, service, version}` |
 | `POST /v1/record` | `{subject, role, text}` | `{subject, extracted, total_entries, raw_messages}` |
 | `POST /v1/recall` | `{subject, query, budget?}` | `{subject, injection, lines[], est_tokens, budget, summaries[]}` |
@@ -41,8 +42,14 @@ cargo run --release -p xuji-http -- --port 8787 --data-dir ./data
 - `budget`：注入 Token 预算，默认 600，钳制 200–2000。`est_tokens` 为本地估算口径，
   不是任何 LLM API 的真实 usage。
 - `layer`：`core` / `active`（缺省）/ `ephemeral`，中文名亦可。
-- `entries[]`：`{id, title, content, category, layer, importance, state, src_ids}`；
-  `state` 为 `active` 或 `superseded`（旧值被新值替代，保留可查、不注入）。
+- `entries[]`：`{id, title, content, category, layer, importance, state, src_ids,
+  weight, decay_weight, reinforcements, created_at, last_turn, sources[]}`；
+  `state` 为 `active` / `superseded`（旧值被新值替代，保留可查、不注入）/
+  `expired`（临时状态衰减权重 <0.05，不再注入、保留可查）；
+  `weight` 为存储权重 w，`decay_weight` 为当前衰减权重（0–1，注入评分口径），
+  `reinforcements` 为强化次数 k，`sources[]` 为来源原文
+  `{id, role, text}`（原文已轮转清理时 text 为空串）。新字段均为
+  向后兼容新增，旧客户端忽略即可。
 - `import` 覆盖目标主体现有记忆；落点以 `subject` 参数为准，包内 subject 不决定落点。
 
 ## 错误

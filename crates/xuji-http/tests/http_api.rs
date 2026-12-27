@@ -196,6 +196,73 @@ fn six_verbs_over_http_with_isolation_and_conflict() {
     assert!(!v["entries"].as_array().unwrap().is_empty());
 }
 
+fn req_raw(addr: SocketAddr, path: &str) -> (u16, String, String) {
+    let mut s = TcpStream::connect(addr).unwrap();
+    write!(
+        s,
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).unwrap();
+    let status: u16 = raw
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap_or(("", ""));
+    (status, head.to_string(), body.to_string())
+}
+
+#[test]
+fn inspector_page_and_inspect_fields() {
+    // M2 管理台：页面嵌入二进制，数据走 API 同令牌鉴权。
+    let addr = start(Some("secret-token".into()));
+    for path in ["/", "/inspector"] {
+        let (st, head, body) = req_raw(addr, path);
+        assert_eq!(st, 200, "{path}");
+        assert!(head.contains("text/html"), "{head}");
+        assert!(body.contains("记忆检查器"), "{path} 页面内容");
+        assert!(body.contains("/v1/inspect"), "页面须真连 API");
+        assert!(!body.contains("<select"), "无原生 select");
+    }
+    // inspect 新字段：权重/衰减/来源原文（管理台依赖）
+    let (st, _) = req(
+        addr,
+        "POST",
+        "/v1/record",
+        Some(&json!({
+            "subject": "lin", "role": "user",
+            "text": "我搬家了，现在住在江城市解放路12号"
+        })),
+        Some("secret-token"),
+    );
+    assert_eq!(st, 200);
+    let (st, v) = req(
+        addr,
+        "GET",
+        "/v1/inspect?subject=lin",
+        None,
+        Some("secret-token"),
+    );
+    assert_eq!(st, 200);
+    let e = v["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["content"].as_str().unwrap().contains("江城市解放路12号"))
+        .expect("完整地址条目");
+    assert!(e["weight"].as_f64().unwrap() > 0.0, "{e}");
+    assert!(e["decay_weight"].as_f64().unwrap() > 0.0, "{e}");
+    assert!(e["reinforcements"].is_number(), "{e}");
+    assert!(
+        e["sources"].as_array().unwrap().iter().any(|s| {
+            s["text"].as_str().unwrap().contains("江城市解放路12号") && s["role"] == "user"
+        }),
+        "来源原文: {e}"
+    );
+}
+
 #[test]
 fn errors_and_token() {
     let addr = start(Some("secret-token".into()));

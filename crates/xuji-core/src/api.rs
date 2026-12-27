@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::memory::{
-    current_turn, est_tokens, layer_name, rebuild_index, store_memory_layered, Entry,
+    current_turn, decay, est_tokens, layer_name, rebuild_index, store_memory_layered, Entry,
     InMemoryStore, Memory, MemoryStore, TAU_ACTIVE, TAU_CORE, TAU_EPHEMERAL, TOKEN_BUDGET,
 };
 use crate::store_json::JsonFileMemoryStore;
@@ -49,6 +49,15 @@ pub struct RecallReport {
     pub summaries: Vec<String>,
 }
 
+/// 条目来源原文（溯源）：来源消息 id + 角色 + 原文。
+/// 原文已被轮转清理时 text 为空串，id 仍保留可查。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceView {
+    pub id: i64,
+    pub role: String,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EntryView {
     pub id: String,
@@ -57,9 +66,32 @@ pub struct EntryView {
     pub category: String,
     pub layer: String,
     pub importance: i32,
-    /// active / superseded（被新值替代，保留可查、不注入）。
+    /// active / superseded（被新值替代，保留可查、不注入）/
+    /// expired（临时状态衰减殆尽，不再注入，保留可查）。
     pub state: String,
     pub src_ids: Vec<i64>,
+    /// 存储权重 w（LTP 强化时重置为 1）。
+    #[serde(default = "one_f64")]
+    pub weight: f64,
+    /// 当前衰减权重 decay(tau,k,last,cur)，注入评分口径，0–1。
+    #[serde(default = "one_f64")]
+    pub decay_weight: f64,
+    /// 强化次数 k（被重复提及/命中晋升的计数）。
+    #[serde(default)]
+    pub reinforcements: u32,
+    /// 创建时间戳（秒）。
+    #[serde(default)]
+    pub created_at: i64,
+    /// 最近强化轮次（消息 id 时钟）。
+    #[serde(default)]
+    pub last_turn: i64,
+    /// 来源原文列表（与 src_ids 对应）。
+    #[serde(default)]
+    pub sources: Vec<SourceView>,
+}
+
+fn one_f64() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,33 +226,61 @@ impl Xuji {
         })
     }
 
-    /// 列该主体全部记忆条目（含 superseded，标明状态）。
+    /// 列该主体全部记忆条目（含 superseded/expired，标明状态，
+    /// 带权重与来源原文，供管理台检查器展示）。
     pub fn inspect(&self, subject: &str) -> InspectReport {
-        let entries = self
-            .mem
-            .memories(subject)
-            .iter()
-            .map(|e| EntryView {
-                id: entry_id(e),
-                title: e.title_card(),
-                content: e.c.clone(),
-                category: e.cat.clone(),
-                layer: layer_name(e.tau).to_string(),
-                importance: e.imp,
-                state: if e.is_superseded() {
-                    "superseded".into()
-                } else {
-                    "active".into()
-                },
-                src_ids: e.src_ids.clone(),
-            })
-            .collect();
-        InspectReport {
-            subject: subject.to_string(),
-            entries,
-            summaries: self.mem.summaries(subject).len(),
-            raw_messages: self.mem.raw_len(subject),
-        }
+        self.mem.mutate_session(subject, |sess| {
+            let cur = current_turn(sess);
+            let entries = sess
+                .mem
+                .iter()
+                .map(|e| {
+                    let decay_weight = decay(e.tau, e.k, e.lr, cur);
+                    let state = if e.is_superseded() {
+                        "superseded"
+                    } else if e.tau == TAU_EPHEMERAL && decay_weight < 0.05 {
+                        // 与注入侧同口径：临时状态衰减 <0.05 不再注入。
+                        "expired"
+                    } else {
+                        "active"
+                    };
+                    let sources = e
+                        .src_ids
+                        .iter()
+                        .map(|id| {
+                            let raw = sess.raw.iter().find(|m| m.id == *id);
+                            SourceView {
+                                id: *id,
+                                role: raw.map(|m| m.r.clone()).unwrap_or_default(),
+                                text: raw.map(|m| m.c.clone()).unwrap_or_default(),
+                            }
+                        })
+                        .collect();
+                    EntryView {
+                        id: entry_id(e),
+                        title: e.title_card(),
+                        content: e.c.clone(),
+                        category: e.cat.clone(),
+                        layer: layer_name(e.tau).to_string(),
+                        importance: e.imp,
+                        state: state.into(),
+                        src_ids: e.src_ids.clone(),
+                        weight: e.w,
+                        decay_weight,
+                        reinforcements: e.k,
+                        created_at: e.ts,
+                        last_turn: e.lr,
+                        sources,
+                    }
+                })
+                .collect();
+            InspectReport {
+                subject: subject.to_string(),
+                entries,
+                summaries: sess.sum.len(),
+                raw_messages: sess.raw.len(),
+            }
+        })
     }
 
     /// 导出该主体全部记忆资产（JSON 包，不含任何 API Key）。

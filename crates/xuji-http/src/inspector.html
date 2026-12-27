@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>絮记 · 记忆检查器</title>
+<style>
+  :root{
+    --bg:#f4f5f7; --surface:#ffffff; --surface2:#eef0f3; --text:#1c2430;
+    --muted:#68727f; --border:#dde1e7; --accent:#476b9c; --accent-soft:#e8eef5;
+    --danger:#b03a3a; --ok:#2e7d4f; --warn:#9a6a1c;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);
+    font:14px/1.55 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+  header{background:var(--surface);border-bottom:1px solid var(--border);
+    padding:12px 16px;display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+  header h1{font-size:17px;margin:0;font-weight:650}
+  header h1 span{color:var(--muted);font-weight:400;font-size:13px;margin-left:6px}
+  .spacer{flex:1}
+  label{font-size:12px;color:var(--muted);display:block;margin-bottom:4px}
+  input[type=text],input[type=password],input[type=number],textarea{
+    border:1px solid var(--border);border-radius:8px;padding:7px 10px;
+    font:inherit;background:var(--surface);color:var(--text);width:100%}
+  input:focus,textarea:focus{outline:2px solid var(--accent-soft);border-color:var(--accent)}
+  textarea{resize:vertical;min-height:64px}
+  button{border:1px solid var(--border);background:var(--surface);color:var(--text);
+    border-radius:8px;padding:7px 14px;font:inherit;cursor:pointer}
+  button:hover{border-color:var(--accent);color:var(--accent)}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  button.primary:hover{color:#fff;opacity:.92}
+  button.danger:hover{border-color:var(--danger);color:var(--danger)}
+  button.small{padding:3px 10px;font-size:12.5px}
+  .field{min-width:150px}
+  .field.subject{min-width:180px}
+  main{max-width:1280px;margin:0 auto;padding:16px;
+    display:grid;grid-template-columns:380px 1fr;gap:16px;align-items:start}
+  @media (max-width:860px){main{grid-template-columns:1fr}}
+  .card{background:var(--surface);border:1px solid var(--border);
+    border-radius:10px;padding:14px 16px;margin-bottom:16px}
+  .card h2{font-size:14px;margin:0 0 10px;font-weight:650}
+  .card h2 span{color:var(--muted);font-weight:400;font-size:12px}
+  .row{display:flex;gap:8px;align-items:end;flex-wrap:wrap}
+  .row>*{flex:1}
+  .row>button{flex:0 0 auto}
+  .seg{display:inline-flex;border:1px solid var(--border);border-radius:8px;overflow:hidden}
+  .seg button{border:0;border-radius:0;padding:6px 12px;background:var(--surface)}
+  .seg button.on{background:var(--accent);color:#fff}
+  .metrics{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px}
+  .metric{background:var(--surface);border:1px solid var(--border);border-radius:10px;
+    padding:8px 14px;min-width:92px}
+  .metric b{display:block;font-size:18px;font-weight:650}
+  .metric span{font-size:12px;color:var(--muted)}
+  .entry{border:1px solid var(--border);border-radius:10px;padding:12px 14px;
+    margin-bottom:10px;background:var(--surface)}
+  .entry.new{border-color:var(--accent);background:var(--accent-soft)}
+  .entry.dim{opacity:.62}
+  .entry .title{font-weight:650}
+  .entry .content{margin:2px 0 8px;word-break:break-word}
+  .badges{display:flex;gap:6px;flex-wrap:wrap;font-size:12px}
+  .badge{background:var(--surface2);border-radius:6px;padding:1px 8px;color:var(--muted)}
+  .badge.core{background:var(--accent-soft);color:var(--accent)}
+  .badge.superseded{background:#f3e8e8;color:var(--danger)}
+  .badge.expired{background:#f5eeda;color:var(--warn)}
+  .badge.active{background:#e6f2ea;color:var(--ok)}
+  .actions{display:flex;gap:6px;margin-top:10px;flex-wrap:wrap}
+  .src{margin-top:8px;border-top:1px dashed var(--border);padding-top:8px;
+    font-size:12.5px;color:var(--muted)}
+  .src div{margin:3px 0;word-break:break-word}
+  .bar{height:8px;background:var(--surface2);border-radius:4px;overflow:hidden;margin:8px 0}
+  .bar i{display:block;height:100%;background:var(--accent)}
+  pre{background:var(--surface2);border-radius:8px;padding:10px 12px;
+    white-space:pre-wrap;word-break:break-word;font:12.5px/1.6 ui-monospace,Menlo,Consolas,monospace;margin:8px 0}
+  .line{display:flex;gap:8px;font-size:12.5px;padding:4px 0;border-bottom:1px dashed var(--border)}
+  .line .tok{margin-left:auto;color:var(--muted);flex:0 0 auto}
+  .hint{font-size:12px;color:var(--muted);margin-top:6px}
+  #toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);
+    background:var(--text);color:#fff;border-radius:8px;padding:9px 18px;
+    opacity:0;pointer-events:none;transition:opacity .2s;max-width:90vw}
+  #toast.show{opacity:1}
+  .empty{color:var(--muted);text-align:center;padding:28px 0}
+  .toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px}
+  .toolbar .grow{flex:1;min-width:140px}
+</style>
+</head>
+<body>
+<header>
+  <h1>絮记<span>记忆检查器 · 本地文本记忆引擎</span></h1>
+  <div class="spacer"></div>
+  <div class="field subject"><label for="subject">主体 subject（隔离根）</label>
+    <input type="text" id="subject" value="lin" autocomplete="off"></div>
+  <div class="field"><label for="token">令牌（无令牌留空）</label>
+    <input type="password" id="token" autocomplete="off"></div>
+  <button class="primary" id="loadBtn">加载</button>
+  <button id="exportBtn">导出</button>
+  <button id="importBtn">导入</button>
+  <input type="file" id="importFile" accept=".json,application/json" hidden>
+</header>
+
+<main>
+  <section>
+    <div class="card">
+      <h2>对话录入 <span>record · 本地抽取零 Token</span></h2>
+      <div class="seg" id="roleSeg">
+        <button data-role="user" class="on">用户</button>
+        <button data-role="assistant">AI</button>
+      </div>
+      <div style="height:8px"></div>
+      <textarea id="recordText" placeholder="例如：我搬家了，现在住在江城市解放路12号"></textarea>
+      <div style="height:8px"></div>
+      <button class="primary" id="recordBtn">录入一轮</button>
+      <div class="hint" id="recordHint"></div>
+    </div>
+
+    <div class="card">
+      <h2>手动新增 <span>remember</span></h2>
+      <textarea id="rememberText" placeholder="手动钉一条记忆"></textarea>
+      <div style="height:8px"></div>
+      <div class="row">
+        <div class="seg" id="layerSeg">
+          <button data-layer="core">核心锚点</button>
+          <button data-layer="active" class="on">活跃</button>
+          <button data-layer="ephemeral">临时</button>
+        </div>
+        <button class="primary" id="rememberBtn">新增</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>注入预览 <span>recall · 预算装配账</span></h2>
+      <div class="row">
+        <div><label for="query">查询文本</label>
+          <input type="text" id="query" placeholder="例如：我住在哪里"></div>
+        <div style="flex:0 0 96px"><label for="budget">预算 Token</label>
+          <input type="number" id="budget" value="600" min="200" max="2000"></div>
+        <button class="primary" id="recallBtn">装配</button>
+      </div>
+      <div id="recallOut"></div>
+    </div>
+  </section>
+
+  <section>
+    <div class="metrics" id="metrics"></div>
+    <div class="card">
+      <h2>记忆条目 <span>inspect · 含已替代/已过期，保留可查</span></h2>
+      <div class="toolbar">
+        <div class="seg" id="filterSeg">
+          <button data-filter="all" class="on">全部</button>
+          <button data-filter="CoreAnchor">锚点</button>
+          <button data-filter="ActiveContext">活跃</button>
+          <button data-filter="EphemeralState">临时</button>
+          <button data-filter="superseded">已替代</button>
+          <button data-filter="expired">已过期</button>
+        </div>
+        <div class="grow"><input type="text" id="search" placeholder="搜索条目内容"></div>
+      </div>
+      <div id="entries"><div class="empty">点「加载」读取该主体记忆</div></div>
+    </div>
+  </section>
+</main>
+<div id="toast"></div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c =>
+  ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+let role = "user", layer = "active", filter = "all";
+let entries = [], newIds = new Set();
+
+$("token").value = sessionStorage.getItem("xuji-token") || "";
+$("token").addEventListener("change", () =>
+  sessionStorage.setItem("xuji-token", $("token").value.trim()));
+
+function toast(msg){
+  const t = $("toast"); t.textContent = msg; t.classList.add("show");
+  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), 2600);
+}
+async function api(method, path, body){
+  const token = $("token").value.trim();
+  const resp = await fetch(path, {
+    method,
+    headers: {"Content-Type":"application/json",
+      ...(token ? {Authorization:"Bearer " + token} : {})},
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    const e = data.error || {};
+    throw new Error((e.code || resp.status) + "：" + (e.message || "请求失败"));
+  }
+  return data;
+}
+const subject = () => $("subject").value.trim();
+function needSubject(){
+  if (!subject()) { toast("先填主体 subject"); throw new Error("no subject"); }
+  return subject();
+}
+function seg(id, attr, set){
+  $(id).addEventListener("click", ev => {
+    const b = ev.target.closest("button"); if (!b) return;
+    [...$(id).children].forEach(x => x.classList.toggle("on", x === b));
+    set(b.dataset[attr]);
+  });
+}
+seg("roleSeg", "role", v => role = v);
+seg("layerSeg", "layer", v => layer = v);
+seg("filterSeg", "filter", v => { filter = v; renderEntries(); });
+$("search").addEventListener("input", renderEntries);
+
+const LAYER_NAME = {CoreAnchor:"核心锚点", ActiveContext:"活跃", EphemeralState:"临时"};
+const STATE_NAME = {active:"生效中", superseded:"已被新值替代", expired:"已过期"};
+
+async function load(keepNew){
+  const s = needSubject();
+  const r = await api("GET", "/v1/inspect?subject=" + encodeURIComponent(s));
+  entries = r.entries || [];
+  if (!keepNew) newIds = new Set();
+  const count = f => entries.filter(f).length;
+  const metrics = [
+    ["条目总数", entries.length],
+    ["核心锚点", count(e => e.layer === "CoreAnchor" && e.state === "active")],
+    ["活跃", count(e => e.layer === "ActiveContext" && e.state === "active")],
+    ["临时", count(e => e.layer === "EphemeralState" && e.state === "active")],
+    ["已替代", count(e => e.state === "superseded")],
+    ["已过期", count(e => e.state === "expired")],
+    ["原始消息", r.raw_messages ?? 0],
+    ["摘要", r.summaries ?? 0],
+  ];
+  $("metrics").innerHTML = metrics.map(([k, v]) =>
+    `<div class="metric"><b>${v}</b><span>${k}</span></div>`).join("");
+  renderEntries();
+  return r;
+}
+
+function renderEntries(){
+  const q = $("search").value.trim();
+  const list = entries.filter(e => {
+    if (filter === "superseded" || filter === "expired") {
+      if (e.state !== filter) return false;
+    } else if (filter !== "all" && e.layer !== filter) return false;
+    return !q || e.content.includes(q) || e.title.includes(q) || e.category.includes(q);
+  });
+  if (!list.length) {
+    $("entries").innerHTML = `<div class="empty">没有符合条件的条目</div>`;
+    return;
+  }
+  $("entries").innerHTML = list.map(e => `
+    <div class="entry ${newIds.has(e.id) ? "new" : ""} ${e.state !== "active" ? "dim" : ""}"
+         data-id="${esc(e.id)}">
+      <div class="title">${esc(e.title)}</div>
+      <div class="content">${esc(e.content)}</div>
+      <div class="badges">
+        <span class="badge ${e.layer === "CoreAnchor" ? "core" : ""}">${LAYER_NAME[e.layer] || esc(e.layer)}</span>
+        <span class="badge">${esc(e.category)}</span>
+        <span class="badge ${esc(e.state)}">${STATE_NAME[e.state] || esc(e.state)}</span>
+        <span class="badge">重要度 ${e.importance}</span>
+        <span class="badge">权重 ${Number(e.weight).toFixed(2)}</span>
+        <span class="badge">衰减 ${Number(e.decay_weight).toFixed(3)}</span>
+        <span class="badge">强化 ${e.reinforcements} 次</span>
+      </div>
+      ${(e.sources && e.sources.length) ? `
+        <div class="src"><b>来源溯源</b>
+          ${e.sources.map(s => `<div>#${s.id} ${esc(s.role || "?")}：${esc(s.text || "（原文已轮转清理）")}</div>`).join("")}
+        </div>` : ""}
+      <div class="actions">
+        <button class="small" data-act="pin">钉到锚点</button>
+        <button class="small" data-act="edit">编辑</button>
+        <button class="small danger" data-act="del">删除</button>
+      </div>
+      <div class="editbox" hidden>
+        <textarea></textarea>
+        <div class="hint">编辑语义：新文本 remember 入库（同层级），旧条目 forget 删除。</div>
+        <div class="actions">
+          <button class="small primary" data-act="save">保存编辑</button>
+          <button class="small" data-act="cancel">取消</button>
+        </div>
+      </div>
+    </div>`).join("");
+}
+
+$("entries").addEventListener("click", async ev => {
+  const btn = ev.target.closest("button[data-act]"); if (!btn) return;
+  const box = btn.closest(".entry");
+  const id = box.dataset.id;
+  const entry = entries.find(e => e.id === id);
+  const act = btn.dataset.act;
+  try {
+    if (act === "edit") {
+      const eb = box.querySelector(".editbox");
+      eb.hidden = false;
+      eb.querySelector("textarea").value = entry.content;
+      eb.querySelector("textarea").focus();
+    } else if (act === "cancel") {
+      box.querySelector(".editbox").hidden = true;
+    } else if (act === "save") {
+      const text = box.querySelector(".editbox textarea").value.trim();
+      if (!text) return toast("编辑文本不能为空");
+      const layerName = {CoreAnchor:"core", EphemeralState:"ephemeral"}[entry.layer] || "active";
+      await api("POST", "/v1/remember", {subject: needSubject(), text, layer: layerName});
+      await api("POST", "/v1/forget", {subject: subject(), entry_id: id});
+      toast("已编辑：新条目入库，旧条目删除");
+      await load();
+    } else if (act === "pin") {
+      await api("POST", "/v1/remember", {subject: needSubject(), text: entry.content, layer: "core"});
+      toast("已钉到核心锚点");
+      await load();
+    } else if (act === "del") {
+      const r = await api("POST", "/v1/forget", {subject: needSubject(), entry_id: id});
+      toast(r.forgotten ? "已删除" : "条目不存在或已删除");
+      await load();
+    }
+  } catch (e) { toast(e.message); }
+});
+
+$("loadBtn").addEventListener("click", () =>
+  load().then(() => toast("已加载主体「" + subject() + "」")).catch(e => toast(e.message)));
+$("subject").addEventListener("keydown", e => { if (e.key === "Enter") $("loadBtn").click(); });
+
+$("recordBtn").addEventListener("click", async () => {
+  try {
+    const text = $("recordText").value.trim();
+    if (!text) return toast("先输入对话文本");
+    const before = new Set(entries.map(e => e.id));
+    const r = await api("POST", "/v1/record",
+      {subject: needSubject(), role, text});
+    $("recordHint").textContent =
+      `本轮抽取 ${r.extracted} 条，条目总数 ${r.total_entries}，原始消息 ${r.raw_messages}`;
+    await load(true);
+    newIds = new Set(entries.filter(e => !before.has(e.id)).map(e => e.id));
+    renderEntries();
+    $("recordText").value = "";
+    toast(newIds.size ? `新抽取 ${newIds.size} 条，已高亮` : "已录入，本轮无新条目");
+  } catch (e) { toast(e.message); }
+});
+
+$("rememberBtn").addEventListener("click", async () => {
+  try {
+    const text = $("rememberText").value.trim();
+    if (!text) return toast("先输入记忆文本");
+    await api("POST", "/v1/remember", {subject: needSubject(), text, layer});
+    $("rememberText").value = "";
+    toast("已新增记忆");
+    await load();
+  } catch (e) { toast(e.message); }
+});
+
+$("recallBtn").addEventListener("click", async () => {
+  try {
+    const budget = Number($("budget").value) || 600;
+    const r = await api("POST", "/v1/recall",
+      {subject: needSubject(), query: $("query").value, budget});
+    const pct = Math.min(100, Math.round(r.est_tokens / r.budget * 100));
+    $("recallOut").innerHTML = `
+      <div class="bar"><i style="width:${pct}%"></i></div>
+      <div class="hint">注入 ${r.est_tokens} / ${r.budget} Token（本地估算口径）· ${r.lines.length} 行</div>
+      ${r.lines.map(l => `<div class="line">
+        <span class="badge ${l.kind === "anchor" ? "core" : ""}">${l.kind === "anchor" ? "锚点标题卡" : "命中/填充"}</span>
+        <span>${esc(l.text)}</span><span class="tok">${l.est_tokens} tok</span></div>`).join("")}
+      <label style="margin-top:10px">注入文本（拼进 system prompt）</label>
+      <pre>${esc(r.injection || "（无注入）")}</pre>
+      ${(r.summaries && r.summaries.length)
+        ? `<label>摘要（独立预算）</label><pre>${esc(r.summaries.join("\n"))}</pre>` : ""}`;
+  } catch (e) { toast(e.message); }
+});
+
+$("exportBtn").addEventListener("click", async () => {
+  try {
+    const pkg = await api("POST", "/v1/export", {subject: needSubject()});
+    const blob = new Blob([JSON.stringify(pkg, null, 2)], {type: "application/json"});
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "xuji-" + subject() + ".json";
+    a.click();
+    URL.revokeObjectURL(a.href);
+    toast("已导出资产包");
+  } catch (e) { toast(e.message); }
+});
+$("importBtn").addEventListener("click", () => $("importFile").click());
+$("importFile").addEventListener("change", async ev => {
+  try {
+    const file = ev.target.files[0]; if (!file) return;
+    const pkg = JSON.parse(await file.text());
+    const r = await api("POST", "/v1/import", {subject: needSubject(), package: pkg});
+    toast(`已导入 ${r.imported_entries} 条到主体「${subject()}」（覆盖现有记忆）`);
+    await load();
+  } catch (e) { toast("导入失败：" + e.message); }
+  ev.target.value = "";
+});
+
+load().catch(e => toast(e.message));
+</script>
+</body>
+</html>

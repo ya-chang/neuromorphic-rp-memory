@@ -13,7 +13,9 @@ pub mod api;
 pub mod memory;
 pub mod store_json;
 
-pub use api::{EntryView, InspectReport, RecallLine, RecallReport, RecordReport, Xuji};
+pub use api::{
+    EntryView, InspectReport, RecallLine, RecallReport, RecordReport, SourceView, Xuji,
+};
 pub use memory::{Entry, InMemoryStore, Memory, MemoryStore, RawMessage, SessionMemory};
 pub use store_json::JsonFileMemoryStore;
 

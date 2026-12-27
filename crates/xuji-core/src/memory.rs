@@ -1694,6 +1694,44 @@ fn compiled_rules() -> &'static Vec<(&'static str, Vec<Regex>)> {
     })
 }
 
+/// 地址尾段续接：「市解放路12号3栋502室」整体取回。
+/// 形态：可选 市/区/县 + 路名（1–6 个汉字）+ 路/街/巷/弄，
+/// 其后跟门牌数字与 号/栋/幢/单元/室/楼/层/院/桥 组合。不匹配返回 None，
+/// 避免把普通句子尾巴吞进地点值。
+fn address_tail(rest: &str) -> Option<String> {
+    let chars: Vec<char> = rest.chars().collect();
+    let mut i = 0;
+    if chars.first().is_some_and(|c| "市区县".contains(*c)) {
+        i += 1;
+    }
+    // 路名：1–6 个汉字，以 路/街/巷/弄 收尾（收尾字本身计入）。
+    let name_start = i;
+    let mut road_end = None;
+    while i < chars.len() && i - name_start < 7 {
+        let c = chars[i];
+        if "路街巷弄".contains(c) {
+            if i > name_start {
+                road_end = Some(i + 1);
+            }
+            break;
+        }
+        if !is_cjk(c) || is_stop(c) {
+            break;
+        }
+        i += 1;
+    }
+    let mut end = road_end?;
+    while end < chars.len() {
+        let c = chars[end];
+        if c.is_ascii_digit() || "号栋幢单元室楼层院桥".contains(c) {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    Some(chars[..end].iter().collect())
+}
+
 pub fn local_extract(texts: &[String]) -> Vec<(String, String, i32)> {
     let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for text in texts {
@@ -1712,6 +1750,9 @@ pub fn local_extract(texts: &[String]) -> Vec<(String, String, i32)> {
                             // 地点规则懒惰匹配以山/城/街等字收尾，「中山路88号」
                             // 会在「中山」停住截断地址。捕获后若紧跟路/街/巷/弄
                             // 或门牌数字，续接完整地址段再清洗。
+                            // 「江城市解放路12号」在「江城」停住，续接段以「市」
+                            // 开头：认「市/区/县 + 路名(≤6字) + 路/街/巷/弄 +
+                            // 门牌」形态整体续接（絮记 M2 修复）。
                             let extended;
                             let raw_part = if *category == "地点" {
                                 let rest = &text[part.end()..];
@@ -1722,10 +1763,14 @@ pub fn local_extract(texts: &[String]) -> Vec<(String, String, i32)> {
                                             || "路街巷弄号栋幢单元室楼层院桥".contains(*c)
                                     })
                                     .collect();
+                                let addr_tail = address_tail(rest);
                                 if cont.starts_with(['路', '街', '巷', '弄'])
                                     || cont.chars().next().is_some_and(|c| c.is_ascii_digit())
                                 {
                                     extended = format!("{}{cont}", part.as_str());
+                                    extended.as_str()
+                                } else if let Some(tail) = addr_tail {
+                                    extended = format!("{}{tail}", part.as_str());
                                     extended.as_str()
                                 } else {
                                     part.as_str()
@@ -1936,7 +1981,10 @@ fn implicit_regexes() -> &'static Vec<Regex> {
             // 10 现住：我住在杭州 / 我搬到成都了 / 现在在上海生活
             // 捕获上限 20：完整地址「海州市中山路88号3栋502室」13 字，
             // 旧上限 10 会截断长值（絮记评测前修复）。
-            r"我(?:现在)?(?:住在|搬到|搬去了?|定居在?)(.{1,20})",
+            // 段首「现在住在…」也认（「我搬家了，现在住在江城市解放路12号」
+            // 逗号切段后第二段无「我」，旧规则只剩地点碎片「住在江城」）；
+            // 段首锚定防「他现在住在…」第三方冒充。
+            r"(?:我(?:现在)?|^现在)(?:住在|搬到|搬去了?|定居在?)(.{1,20})",
             // 11 老家/籍贯：我老家在四川 / 我是四川人
             r"(?:我)?老家(?:在|是)(.{1,10})",
             // 12 工作：我在医院上班 / 我做设计的 / 我转行做产品了
@@ -5302,6 +5350,30 @@ mod tests {
         assert!(
             facts.iter().any(|(_, c, _, tau)| c.starts_with("健康：") && *tau == TAU_CORE),
             "本人过敏仍进锚点: {facts:?}"
+        );
+    }
+
+    /// M2 回归：搬家句逗号切段后「现在住在江城市解放路12号」须完整入库，
+    /// 不得只剩地点碎片「住在江城」；第三方「他现在住在…」不得冒充现住。
+    #[test]
+    fn moved_house_full_address_not_truncated() {
+        let facts = extract_facts("我搬家了，现在住在江城市解放路12号");
+        assert!(
+            facts
+                .iter()
+                .any(|(_, c, _, _)| c == "现状：住在江城市解放路12号"),
+            "完整地址进现住锚点: {facts:?}"
+        );
+        assert!(
+            facts.iter().all(|(_, c, _, _)| c != "地点：住在江城"),
+            "截断碎片不得残留: {facts:?}"
+        );
+        let facts = extract_facts("他现在住在江城市解放路12号");
+        assert!(
+            facts
+                .iter()
+                .all(|(_, c, _, tau)| !c.starts_with("现状：住在") || *tau != TAU_CORE),
+            "第三方现住不得冒充用户锚点: {facts:?}"
         );
     }
 

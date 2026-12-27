@@ -62,6 +62,16 @@ const r = await xuji.recall("lin", "我生日是哪天");
 console.log(r.injection);
 ```
 
+## 管理台（记忆检查器）
+
+`xuji-http` 内置单文件管理台，嵌入二进制、零构建零外部依赖。
+服务起来后浏览器打开 `http://127.0.0.1:8787/`（或 `/inspector`）即用：
+主体切换、条目列表（标题卡/层级/重要度/权重/衰减/状态/来源原文）、
+钉住/编辑/删除、手动新增、对话录入看新抽取条目高亮、注入预览
+（预算条 + 逐行溯源账）、导出/导入资产包。页面本身不带数据，
+全部经 `/v1/*` API 读取，与 API 同令牌鉴权（令牌在页面填、
+存 sessionStorage）。编辑语义：新文本 remember 入库、旧条目 forget。
+
 ## 六动词 API
 
 | 动词 | 说明 |
@@ -85,7 +95,7 @@ console.log(r.injection);
 |---|---|---|
 | **高干扰（公开主基线）** | 70%填充与埋点同槽竞争（朋友过敏/同事地址/旧值回忆/假设句/改主意链），干扰70.03%、同槽不同值25,576个 | 写入1,278秒/783条每秒、条目17,000；召回注入262/280、超预算0；真实LLM 280次调用答对277/280（98.9%）。报告 [eval/REPORT-2026-12-26-high.md](eval/REPORT-2026-12-26-high.md) |
 | 低干扰（对照） | 填充为无关闲聊模板，条目309 | 写入900秒/1,111条每秒；召回278/280、隔离0；真实LLM 299次调用答对275/280（98.2%），1题通道超时。报告 [eval/REPORT-2026-12-26.md](eval/REPORT-2026-12-26.md) |
-| 本仓测试 | `cargo test --workspace` | 60通过0失败（引擎50+六动词7+MCP往返1+HTTP往返2） |
+| 本仓测试 | `cargo test --workspace` | 63通过0失败（引擎51+六动词8+MCP往返1+HTTP往返3） |
 
 难看的也写：高干扰首跑（修前）LLM仅79/280（28.2%）——第三方事实
 （朋友过敏/公司团建/假设地址）被抽成用户锚点挤爆预算；本轮已修
@@ -99,7 +109,7 @@ console.log(r.injection);
 ```
 crates/xuji-core/   记忆核：引擎 + 六动词 API + JSON 存储
 crates/xuji-mcp/    MCP stdio server
-crates/xuji-http/   HTTP API server（零新依赖 std 实现）
+crates/xuji-http/   HTTP API server + 内置管理台（零新依赖 std 实现）
 sdk/typescript/     TypeScript SDK（xuji-memory，零运行时依赖）
 docs/API.md         HTTP 路由与字段表
 docs/EVAL.md        评测方法与基线

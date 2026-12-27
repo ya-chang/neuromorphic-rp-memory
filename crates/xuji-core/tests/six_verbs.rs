@@ -109,6 +109,31 @@ fn promise_across_comma_not_fragment() {
 }
 
 #[test]
+fn inspect_carries_weight_and_sources() {
+    // M2 管理台：inspect 须带权重/衰减/强化次数/来源原文（向后兼容新增字段）。
+    let x = Xuji::in_memory();
+    x.record("u", "user", "我搬家了，现在住在江城市解放路12号");
+    let insp = x.inspect("u");
+    let e = insp
+        .entries
+        .iter()
+        .find(|e| e.content.contains("江城市解放路12号"))
+        .expect("完整地址条目");
+    assert!(e.weight > 0.0 && e.decay_weight > 0.0 && e.decay_weight <= 1.0);
+    assert_eq!(e.state, "active");
+    assert!(
+        e.sources.iter().any(|s| s.text.contains("江城市解放路12号") && s.role == "user"),
+        "来源原文应可溯: {:?}",
+        e.sources
+    );
+    // 旧版 JSON（无新字段）仍可反序列化 EntryView。
+    let old = r#"{"id":"x","title":"t","content":"c","category":"现状","layer":"CoreAnchor","importance":9,"state":"active","src_ids":[1]}"#;
+    let v: xuji_core::EntryView = serde_json::from_str(old).expect("旧字段兼容");
+    assert_eq!(v.weight, 1.0);
+    assert!(v.sources.is_empty());
+}
+
+#[test]
 fn job_starting_with_stop_char_kept() {
     // 回归（百万评测发现）：「会计」首字是停用字，曾被清洗剥成「计」丢弃。
     let x = Xuji::in_memory();

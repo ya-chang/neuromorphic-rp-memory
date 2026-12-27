@@ -51,6 +51,13 @@ export interface RecallReport {
   summaries: string[];
 }
 
+export interface SourceView {
+  id: number;
+  role: string;
+  /** 来源原文；已被轮转清理时为空串 */
+  text: string;
+}
+
 export interface EntryView {
   id: string;
   title: string;
@@ -58,9 +65,21 @@ export interface EntryView {
   category: string;
   layer: string;
   importance: number;
-  /** active / superseded（被新值替代，保留可查、不注入） */
-  state: "active" | "superseded" | string;
+  /** active / superseded（被新值替代）/ expired（临时状态衰减殆尽） */
+  state: "active" | "superseded" | "expired" | string;
   src_ids: number[];
+  /** 存储权重 w */
+  weight: number;
+  /** 当前衰减权重 0–1（注入评分口径） */
+  decay_weight: number;
+  /** 强化次数 k */
+  reinforcements: number;
+  /** 创建时间戳（秒） */
+  created_at: number;
+  /** 最近强化轮次 */
+  last_turn: number;
+  /** 来源原文列表 */
+  sources: SourceView[];
 }
 
 export interface InspectReport {

@@ -45,6 +45,11 @@ impl ApiError {
 
 type ApiResult = Result<(u16, Value), ApiError>;
 
+/// 管理台（记忆检查器）单文件页，嵌入二进制，零构建零外部依赖。
+/// 页面本身不带数据；所有数据经 /v1/* API 读取，同令牌鉴权
+/// （令牌在页面输入框填，存 sessionStorage，请求带 Authorization）。
+const INSPECTOR_HTML: &str = include_str!("inspector.html");
+
 /// 在已绑定的 listener 上阻塞服务（每连接一线程）。
 pub fn serve(listener: TcpListener, xuji: Arc<Xuji>, config: ServerConfig) {
     let token = Arc::new(config.token);
@@ -75,20 +80,26 @@ pub fn check_bind(ip: IpAddr, token: &Option<String>) -> Result<(), String> {
 fn handle(stream: TcpStream, xuji: &Xuji, token: Option<&str>) -> std::io::Result<()> {
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
-    let (status, body) = match read_request(&mut reader) {
+    let (status, content_type, payload) = match read_request(&mut reader) {
+        Ok(req) if req.method == "GET" && (req.path == "/" || req.path == "/inspector") => (
+            200,
+            "text/html; charset=utf-8",
+            INSPECTOR_HTML.to_string(),
+        ),
         Ok(req) => match route(xuji, token, &req) {
-            Ok((status, value)) => (status, value),
+            Ok((status, value)) => (status, "application/json; charset=utf-8", value.to_string()),
             Err(e) => (
                 e.status,
-                json!({"error": {"code": e.code, "message": e.message}}),
+                "application/json; charset=utf-8",
+                json!({"error": {"code": e.code, "message": e.message}}).to_string(),
             ),
         },
         Err(e) => (
             e.status,
-            json!({"error": {"code": e.code, "message": e.message}}),
+            "application/json; charset=utf-8",
+            json!({"error": {"code": e.code, "message": e.message}}).to_string(),
         ),
     };
-    let payload = body.to_string();
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
@@ -101,7 +112,7 @@ fn handle(stream: TcpStream, xuji: &Xuji, token: Option<&str>) -> std::io::Resul
     };
     write!(
         writer,
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
         payload.len()
     )?;
     writer.flush()
