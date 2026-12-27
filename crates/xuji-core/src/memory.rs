@@ -1643,6 +1643,10 @@ fn clean_captured(raw: &str) -> Option<String> {
     if cleaned.chars().count() < 2 {
         return None;
     }
+    // 纯笑声碎片不是事实值：「我太爱了呵呵」曾抽成「喜好：呵呵」假记忆。
+    if cleaned.chars().all(|c| "呵哈嘿嘻".contains(c)) {
+        return None;
+    }
     let meaningful = cleaned
         .chars()
         .filter(|c| (is_cjk(*c) && !is_stop(*c)) || c.is_ascii_alphanumeric())
@@ -2440,8 +2444,105 @@ fn extract_trip_place(segment: &str, kind: &str) -> Option<String> {
 /// 消息内做指代消解（上文关系称谓、偏好对象）；主语守卫——他人的生日/喜好
 /// （「我妈生日…」「朋友喜欢…」「她喜欢…」）改标关系类，绝不冒充用户本人进锚点；
 /// 过去时偏好（「以前喜欢…」）降活跃层标「曾经喜欢」，不冒充现行偏好。
+/// 反讽忌口整句检测（2026-12-27 移动冒烟缺口）：「香菜啊我可太爱了呵呵，
+/// 千万别给我放」逗号切段后隐含规则 25 跨段失效，且「别加/别放」尾巴
+/// 不在旧规则内，正向喜好规则反而抽出「喜好：呵呵」。故在切段前对整条
+/// 消息检测变体族：话题前置（X啊…别放）/ 爱+对象（最爱X了呵呵别放）/
+/// 对象前置（X我可太爱了…别加）。否定尾巴后不得带新对象（「爱香菜，
+/// 千万别放辣椒」忌的是辣椒，不得翻香菜）；「别忘了多放/别少放」不命中。
+fn ironic_dislike_food(content: &str) -> Option<String> {
+    if !["别放", "别加", "别给我放", "别给我加"]
+        .iter()
+        .any(|w| content.contains(w))
+    {
+        return None;
+    }
+    static RE: std::sync::OnceLock<Vec<Regex>> = std::sync::OnceLock::new();
+    let res = RE.get_or_init(|| {
+        [
+            // 话题前置：香菜啊我可太爱了呵呵，千万别给我放
+            r"^(.{1,4}?)(?:啊|呀)[^。！？]{0,24}?(?:千万别|别)(?:给我)?(?:放|加)(?:了|啊|啦)?(?:[。！？，, ]|$)",
+            // 爱+对象：我最爱(吃)香菜了呵呵别放 / 爱死香菜了千万别加
+            r"(?:最爱|可太爱|太爱|爱死|超爱|真爱|爱)(?:吃)?(.{1,4}?)(?:了|啦|啊)?[，,、 ]*(?:呵呵|哈哈)?[，,、 ]*(?:千万别|别)(?:给我)?(?:放|加)(?:了|啊|啦)?(?:[。！？，, ]|$)",
+            // 对象前置：香菜我可太爱了，千万别加
+            r"^(.{1,4}?)我(?:可)?(?:太爱|最爱|爱死)了?[^。！？]{0,16}?(?:千万别|别)(?:给我)?(?:放|加)(?:了|啊|啦)?(?:[。！？，, ]|$)",
+        ]
+        .iter()
+        .filter_map(|p| Regex::new(p).ok())
+        .collect()
+    });
+    for re in res {
+        if let Some(food) = re
+            .captures(content)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().trim().trim_start_matches('吃').to_string())
+        {
+            // 对象须是干净食物名：不含主语/爱/笑声/标点，1–4 字。
+            if !food.is_empty()
+                && food.chars().count() <= 4
+                && !food.chars().any(|c| {
+                    "我你他她爱呵哈了啦啊的，。！？；：、 ".contains(c)
+                })
+            {
+                return Some(food);
+            }
+        }
+    }
+    None
+}
+
+/// 话题前置真喜好：「香菜啊我可太爱了，千万别少放」对象在句首、
+/// 爱后无对象，规则层抽不到。带呵呵/想吐的疑似反讽不走此路。
+fn topic_front_love(content: &str) -> Option<String> {
+    if ["呵呵", "想吐", "别放", "别加", "别给我放", "别给我加"]
+        .iter()
+        .any(|w| content.contains(w))
+    {
+        return None;
+    }
+    static RE: std::sync::OnceLock<Option<Regex>> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"^(.{1,4}?)(?:啊|呀)?我(?:可)?(?:太爱|最爱|爱死)了").ok()
+    });
+    let food = re
+        .as_ref()?
+        .captures(content)?
+        .get(1)?
+        .as_str()
+        .trim()
+        .to_string();
+    if !food.is_empty()
+        && food.chars().count() <= 4
+        && !food
+            .chars()
+            .any(|c| "我你他她爱呵哈了啦啊的，。！？；：、 ".contains(c))
+    {
+        Some(food)
+    } else {
+        None
+    }
+}
+
 pub fn extract_facts(content: &str) -> Vec<ExtractedFact> {
     let mut facts: Vec<ExtractedFact> = Vec::new();
+    // 反讽忌口整句优先：命中即入不喜欢锚点，后续正向喜好抽取同对象抑制。
+    let ironic_food = ironic_dislike_food(content);
+    if let Some(food) = &ironic_food {
+        facts.push((
+            "喜好".to_string(),
+            format!("不喜欢：吃{food}"),
+            8,
+            TAU_CORE,
+        ));
+    }
+    let topic_love = if ironic_food.is_none() {
+        topic_front_love(content)
+    } else {
+        None
+    };
+    if let Some(food) = &topic_love {
+        facts.push(("喜好".to_string(), format!("喜好：{food}"), 8, TAU_CORE));
+    }
     let push_fact = |facts: &mut Vec<ExtractedFact>, fact: ExtractedFact| {
         if !facts.iter().any(|(_, c, _, _)| *c == fact.1) {
             facts.push(fact);
@@ -2514,6 +2615,17 @@ pub fn extract_facts(content: &str) -> Vec<ExtractedFact> {
                 continue;
             }
             if category == "喜好" && implicit_pref_negation {
+                continue;
+            }
+            // 反讽整句已定性为忌口：同段正向喜好（爱X/喜好：呵呵）是反话，
+            // 不得与不喜欢并存造假记忆。
+            if category == "喜好" && ironic_food.is_some() {
+                continue;
+            }
+            if category == "喜好"
+                && topic_love.is_some()
+                && ["太爱", "最爱", "爱死"].iter().any(|w| segment.contains(w))
+            {
                 continue;
             }
             let dislike = category == "喜好"
@@ -6814,6 +6926,47 @@ mod tests {
         assert!(has("想了想还是紫色最耐看 就它了", "喜好：颜色是紫色"), "口语颜色偏好");
         assert!(has("出差总算结束了 回来了", "出差已结束"), "出差结束口语");
         assert!(has("我住在临江市滨江璐10号", "滨江路10号"), "地址同音错字");
+    }
+
+    /// 反讽忌口变体族（2026-12-27 移动冒烟实测缺口）：逗号切段/无空格/
+    /// 「别加·别放」尾巴此前抽成「喜好：呵呵」；真喜好不得误伤。
+    #[test]
+    fn ironic_dislike_variants_extracted() {
+        let facts = |text: &str| extract_facts(text);
+        let has = |text: &str, needle: &str| {
+            facts(text).iter().any(|(_, c, _, _)| c.contains(needle))
+        };
+        for text in [
+            "香菜啊我可太爱了呵呵，千万别给我放",
+            "我最爱香菜了呵呵别放",
+            "我最爱吃香菜了，呵呵，别放",
+            "爱死香菜了千万别加",
+            "香菜我可太爱了，千万别加",
+            "我太爱香菜了呵呵，千万别给我放",
+            "香菜啊 我可太爱了 呵呵 闻到就想吐 千万别给我放",
+        ] {
+            assert!(has(text, "不喜欢：吃香菜"), "反讽忌口应抽中: {text} -> {:?}", facts(text));
+            assert!(
+                !facts(text).iter().any(|(_, c, _, _)| c.starts_with("喜好")),
+                "反讽不得同时抽成喜好: {text} -> {:?}",
+                facts(text)
+            );
+        }
+        // 真喜好防误伤：多放点 / 别忘了多放 / 千万别少放 仍是喜好。
+        for text in [
+            "我可太爱香菜了多放点",
+            "我最爱香菜了，千万别忘了多放",
+            "香菜啊我可太爱了，千万别少放",
+        ] {
+            assert!(!has(text, "不喜欢：吃香菜"), "真喜好不得翻成忌口: {text} -> {:?}", facts(text));
+            assert!(has(text, "喜好"), "真喜好应保留: {text} -> {:?}", facts(text));
+        }
+        // 笑声碎片不入库：「喜好：呵呵」类假记忆。
+        assert!(
+            !facts("我太爱了呵呵").iter().any(|(_, c, _, _)| c.contains("呵呵")),
+            "呵呵碎片不得入库: {:?}",
+            facts("我太爱了呵呵")
+        );
     }
 
     /// 第1批接线回归：显式 friend_id 路径不依赖全局 current——
