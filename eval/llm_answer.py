@@ -37,16 +37,23 @@ def call(model: str, system: str, user: str) -> dict:
     return json.loads(out.stdout)
 
 
+import re as _re
+def normalize(text):
+    """判定归一化：去空格与标点（「29 岁」==「29岁」），只影响
+    判定口径，不改原始回答记录。"""
+    return _re.sub(r"[\s，。、；：？！·…—\-「」『』（）()【】\[\]《》\"\'“”‘’.,;:?!]+", "", text or "")
+
 def judge(row: dict, answer: str) -> bool:
-    if any(f in answer for f in row.get("forbid", [])):
+    answer = normalize(answer)
+    if any(normalize(f) in answer for f in row.get("forbid", [])):
         # 过期类 forbid 是「出差中」，回答否定句含该词不算错
         if row["category"] != "过期":
             return False
     expect = row.get("expect", [])
     expect_any = row.get("expect_any", [])
-    if expect and not all(e in answer for e in expect):
+    if expect and not all(normalize(e) in answer for e in expect):
         return False
-    if expect_any and not any(e in answer for e in expect_any):
+    if expect_any and not any(normalize(e) in answer for e in expect_any):
         return False
     return True
 

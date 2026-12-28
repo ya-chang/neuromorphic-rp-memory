@@ -66,9 +66,16 @@ pub struct EntryView {
     pub category: String,
     pub layer: String,
     pub importance: i32,
-    /// active / superseded（被新值替代，保留可查、不注入）/
-    /// expired（临时状态衰减殆尽，不再注入，保留可查）。
+    /// active / superseded（被新值替代进历史层）/ expired（临时
+    /// 状态到期进历史层）。历史层不作当前事实注入，过去式问题
+    /// 带 [已过期] 标记注入。
     pub state: String,
+    /// 临时状态有效期截止轮次（0=无期限）。
+    #[serde(default)]
+    pub valid_until: i64,
+    /// 进入历史层轮次（0=仍为当前事实）。
+    #[serde(default)]
+    pub expired_at: i64,
     pub src_ids: Vec<i64>,
     /// 存储权重 w（LTP 强化时重置为 1）。
     #[serde(default = "one_f64")]
@@ -189,11 +196,7 @@ impl Xuji {
         let mut stats = crate::extraction_llm::LlmStats::default();
         // P1：绑定刚落盘的原始事件 id，Provenance 不再丢失来源。
         let event_id = self.mem.mutate_session(subject, |sess| {
-            sess.raw
-                .iter()
-                .rev()
-                .find(|m| m.c == text)
-                .map(|m| m.id)
+            sess.raw.iter().rev().find(|m| m.c == text).map(|m| m.id)
         });
         let input = crate::extraction::ExtractionInput {
             text: text.to_string(),
@@ -207,8 +210,7 @@ impl Xuji {
         match result {
             Ok(cands) => {
                 stats.candidates = cands.len();
-                let (accepted, rejected) =
-                    crate::extraction_llm::adjudicate(cands, &input);
+                let (accepted, rejected) = crate::extraction_llm::adjudicate(cands, &input);
                 stats.rejected = rejected;
                 stats.accepted = accepted.len();
                 if !accepted.is_empty() {
@@ -327,12 +329,7 @@ impl Xuji {
     /// - FactOnly：事实级遗忘 + 召回抑制，raw 原文保留（默认）；
     /// - EraseSource：另删来源原始消息（src_ids 指向的 raw 整条，
     ///   可能含同句其他事实，调用方须知情），导出不再含原文。
-    pub fn forget_with_scope(
-        &self,
-        subject: &str,
-        entry_id_str: &str,
-        scope: ForgetScope,
-    ) -> bool {
+    pub fn forget_with_scope(&self, subject: &str, entry_id_str: &str, scope: ForgetScope) -> bool {
         self.mem.mutate_session(subject, |sess| {
             let targets: Vec<(String, Vec<i64>)> = sess
                 .mem
@@ -380,10 +377,14 @@ impl Xuji {
                 .iter()
                 .map(|e| {
                     let decay_weight = decay(e.tau, e.k, e.lr, cur);
-                    let state = if e.is_superseded() {
-                        "superseded"
-                    } else if e.tau == TAU_EPHEMERAL && decay_weight < 0.05 {
-                        // 与注入侧同口径：临时状态衰减 <0.05 不再注入。
+                    let state = if e.is_history() {
+                        e.state.as_str()
+                    } else if e.tau == TAU_EPHEMERAL
+                        && ((e.valid_until > 0 && cur > e.valid_until)
+                            || (e.valid_until == 0 && decay_weight < 0.05))
+                    {
+                        // 与注入侧同口径：有效期到（旧数据衰减 <0.05）
+                        // 即历史层，不作当前事实注入。
                         "expired"
                     } else {
                         "active"
@@ -408,6 +409,8 @@ impl Xuji {
                         layer: layer_name(e.tau).to_string(),
                         importance: e.imp,
                         state: state.into(),
+                        valid_until: e.valid_until,
+                        expired_at: e.expired_at,
                         src_ids: e.src_ids.clone(),
                         weight: e.w,
                         decay_weight,
@@ -511,12 +514,15 @@ impl Xuji {
     }
 }
 
-
 /// 候选 → 条目形态（确定性）：第三方加关系前缀，AI 加 AI· 前缀。
 fn candidate_to_entry(c: &crate::domain::CandidateFact) -> (String, String) {
     let text = c.memory_text.trim().to_string();
     if c.owner_hint.0 == "assistant" {
-        let t = if text.starts_with("AI·") { text } else { format!("AI·{text}") };
+        let t = if text.starts_with("AI·") {
+            text
+        } else {
+            format!("AI·{text}")
+        };
         return ("AI自述".into(), t);
     }
     if let Some(who) = c.owner_hint.0.strip_prefix("person:") {

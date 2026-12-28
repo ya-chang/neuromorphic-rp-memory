@@ -1,0 +1,120 @@
+{
+  "noise_mix": {
+    "AI口语": {
+      "msgs": 49835,
+      "ratio": 0.049835
+    },
+    "反讽玩笑": {
+      "msgs": 50277,
+      "ratio": 0.050277
+    },
+    "口语闲聊": {
+      "msgs": 350010,
+      "ratio": 0.35001
+    },
+    "多轮指代碎片": {
+      "msgs": 49725,
+      "ratio": 0.049725
+    },
+    "情绪噪声": {
+      "msgs": 149691,
+      "ratio": 0.149691
+    },
+    "第三方事实": {
+      "msgs": 100003,
+      "ratio": 0.100003
+    },
+    "错别字无标点": {
+      "msgs": 99898,
+      "ratio": 0.099898
+    },
+    "长句嵌套": {
+      "msgs": 100135,
+      "ratio": 0.100135
+    },
+    "隐含相对时间": {
+      "msgs": 50186,
+      "ratio": 0.050186
+    }
+  },
+  "recall": {
+    "by_category": {
+      "AI自述": {
+        "ok": 20,
+        "total": 20
+      },
+      "事实": {
+        "ok": 120,
+        "total": 130
+      },
+      "冲突": {
+        "ok": 50,
+        "total": 50
+      },
+      "约定": {
+        "ok": 30,
+        "total": 30
+      },
+      "过期": {
+        "ok": 10,
+        "total": 10
+      },
+      "隔离": {
+        "ok": 40,
+        "total": 40
+      }
+    },
+    "by_difficulty": {
+      "反讽": {
+        "ok": 30,
+        "total": 30
+      },
+      "口语变形": {
+        "ok": 100,
+        "total": 100
+      },
+      "多轮指代": {
+        "ok": 60,
+        "total": 60
+      },
+      "直述": {
+        "ok": 20,
+        "total": 20
+      },
+      "长句嵌套": {
+        "ok": 40,
+        "total": 40
+      },
+      "隐含推算": {
+        "ok": 20,
+        "total": 30
+      }
+    },
+    "est_tokens_max": 537,
+    "est_tokens_p50": 409,
+    "injection_ok": 270,
+    "injection_ok_rate": 0.9642857142857143,
+    "isolation_leak": 0,
+    "over_budget": 0,
+    "questions": 280,
+    "secs": 0.200946429
+  },
+  "scale": {
+    "engine_version": "0.3.2",
+    "filler_messages": 999760,
+    "messages_per_subject": 100000,
+    "note": "真实长聊口径 1000000 条中文对话消息含埋点（合成但按真人长聊形态生成，固定种子）",
+    "plant_messages": 240,
+    "seed": "0x5eed_2026_1227 + (subject_index + 3 * 7919) * 104729 (LCG), plant_offset=3",
+    "subjects": 10,
+    "total_messages": 1000000
+  },
+  "write": {
+    "entries_total": 3688,
+    "export_json_bytes_total": 2526761,
+    "extracted_entries_delta_sum": 3688,
+    "msgs_per_sec": 21788.621655199437,
+    "secs": 45.895514449,
+    "superseded_total": 30
+  }
+}

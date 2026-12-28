@@ -1,0 +1,12 @@
+    Finished `release` profile [optimized] target(s) in 0.77s
+     Running `target/release/examples/eval_realchat 10 100000 eval/results/2026-12-28-realchat-1m-2.0-fix2-seed3 3`
+[write] subject-0 done, elapsed 4.8s
+[write] subject-1 done, elapsed 9.4s
+[write] subject-2 done, elapsed 14.0s
+[write] subject-3 done, elapsed 18.6s
+[write] subject-4 done, elapsed 23.1s
+[write] subject-5 done, elapsed 27.7s
+[write] subject-6 done, elapsed 32.2s
+[write] subject-7 done, elapsed 36.9s
+[write] subject-8 done, elapsed 41.4s
+[write] subject-9 done, elapsed 45.9s

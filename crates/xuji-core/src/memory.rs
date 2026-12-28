@@ -203,6 +203,52 @@ pub const TITLE_CARD_CHAR_CAP: usize = 24;
 pub const EXPAND_HIT_MAX: usize = 3;
 /// 1.0.31 B 融入 S3：superseded 旧条目保留上限（可查不注入，超限删最旧防膨胀）。
 pub const SUPERSEDED_KEEP_MAX: usize = 200;
+/// 临时状态有效期（消息时钟轮次）：进行中状态在此窗内是当前事实，
+/// 过期降历史层（state=expired，保留可查、过去式问题带标记注入），
+/// 不再按衰减在数轮内被物理剪掉。已结束状态是耐久当前事实，不设有效期。
+pub const EPHEMERAL_TTL_TURNS: i64 = 2000;
+/// 过期/历史层单轮注入上限（条）：预算先保当前事实，历史只占小额。
+pub const HISTORY_INJECT_MAX: usize = 3;
+/// 过去式问题词：命中时历史层（superseded/expired）提权注入并带
+/// [已过期] 标记；非过去式问题不注入历史，防旧值污染当前答案。
+pub const PAST_QUERY_WORDS: &[&str] = &[
+    "以前",
+    "原来",
+    "曾经",
+    "之前",
+    "过去",
+    "旧的",
+    "旧址",
+    "上次",
+    "当时",
+    "从前",
+    "早先",
+    "以往",
+    "那时候",
+    "那时",
+];
+pub fn is_past_query(query: &str) -> bool {
+    PAST_QUERY_WORDS.iter().any(|w| query.contains(w))
+}
+/// 查询与条目的实义二字组重叠数（历史层相关性门：过去式问题只
+/// 注入与问题同话题的旧值，无关旧值不进预算）。过去式词本身不算。
+fn query_overlap(query: &str, content: &str) -> usize {
+    let chars: Vec<char> = query.chars().collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut n = 0;
+    for w in chars.windows(2) {
+        let bg: String = w.iter().collect();
+        if PAST_QUERY_WORDS.contains(&bg.as_str())
+            || bg.chars().any(|c| STOP_CHARS.contains(c) || !is_cjk(c))
+        {
+            continue;
+        }
+        if seen.insert(bg.clone()) && content.contains(&bg) {
+            n += 1;
+        }
+    }
+    n
+}
 pub const VEC_DIM: usize = 256;
 pub const COS_MIN: f64 = 0.05;
 pub const LOCAL_SUMMARY_MAX_CHARS: usize = 120;
@@ -215,6 +261,11 @@ pub const TAU_ACTIVE: u8 = 1;
 pub const TAU_EPHEMERAL: u8 = 2;
 
 const RECALL_HINTS: &[&str] = &[
+    "以前",
+    "原来",
+    "曾经",
+    "还在",
+    "现在还",
     "还记得",
     "记得吗",
     "之前",
@@ -299,6 +350,9 @@ fn one() -> f64 {
 fn five() -> i32 {
     5
 }
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
 fn active_tau() -> u8 {
     TAU_ACTIVE
 }
@@ -348,6 +402,13 @@ pub struct Entry {
     pub lu: i64,
     #[serde(default)]
     pub state: String,
+    /// 临时状态有效期截止轮次（消息 id 时钟，0=无期限）。进行中状态
+    /// 写入时设 cur+EPHEMERAL_TTL_TURNS；到期降历史层不物理删除。
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub valid_until: i64,
+    /// 进入历史层（superseded/expired）的轮次，0=仍为当前事实。
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub expired_at: i64,
     /// V4 摘要来源（local/llm）；mem 条目留空。桌面无此字段，缺失按 local。
     #[serde(default)]
     pub method: String,
@@ -398,6 +459,8 @@ impl Clone for Entry {
             imp: self.imp,
             lu: self.lu,
             state: self.state.clone(),
+            valid_until: self.valid_until,
+            expired_at: self.expired_at,
             method: self.method.clone(),
             tokens: self.tokens,
             title: self.title.clone(),
@@ -467,6 +530,8 @@ impl Entry {
             imp: importance,
             lu: now(),
             state: String::new(),
+            valid_until: 0,
+            expired_at: 0,
             method: String::new(),
             tokens: None,
             title: make_title_card(category, content),
@@ -482,6 +547,11 @@ impl Entry {
     /// mem 条目 state 字段此前未用，借作 supersede 标记，落 memories.meta.state。
     pub fn is_superseded(&self) -> bool {
         self.state == "superseded"
+    }
+    /// 历史层：被新值替代（superseded）或临时状态到期（expired）。
+    /// 不作当前事实检索/注入；过去式问题可带 [已过期] 标记注入。
+    pub fn is_history(&self) -> bool {
+        matches!(self.state.as_str(), "superseded" | "expired")
     }
 
     /// 标题卡（旧数据懒生成，零 Token）。
@@ -517,6 +587,8 @@ impl Entry {
             imp: 5,
             lu: now(),
             state: "done".to_string(),
+            valid_until: 0,
+            expired_at: 0,
             method: "local".to_string(),
             tokens: None,
             title: String::new(),
@@ -2048,18 +2120,30 @@ pub struct DreamReport {
 }
 
 fn ephemeral_expired(item: &Entry, cur: i64) -> bool {
-    !item.is_superseded()
-        && item.tau == TAU_EPHEMERAL
-        && decay(TAU_EPHEMERAL, item.k, item.lr, cur) < 0.05
+    if item.is_history() || item.tau != TAU_EPHEMERAL {
+        return false;
+    }
+    // 有有效期以有效期为准（进行中状态写入时设 TTL）；旧数据无
+    // 有效期才回退衰减口径。
+    if item.valid_until > 0 {
+        cur > item.valid_until
+    } else {
+        decay(TAU_EPHEMERAL, item.k, item.lr, cur) < 0.05
+    }
 }
 
+/// 临时状态到期降历史层（不物理删除）：state=expired + expired_at，
+/// 保留可查，过去式问题带 [已过期] 标记注入。返回降层条数。
 fn prune_bucket(items: &mut Vec<Entry>, cur: i64) -> i64 {
-    if !items.iter().any(|item| ephemeral_expired(item, cur)) {
-        return 0;
+    let mut n = 0;
+    for item in items.iter_mut() {
+        if ephemeral_expired(item, cur) {
+            item.state = "expired".to_string();
+            item.expired_at = cur;
+            n += 1;
+        }
     }
-    let before = items.len();
-    items.retain(|item| !ephemeral_expired(item, cur));
-    (before - items.len()) as i64
+    n
 }
 
 fn merge_payload(old: &mut Entry, other: &Entry) {
@@ -2085,15 +2169,30 @@ pub fn dream(sess: &mut SessionMemory, sid: &str) -> DreamReport {
 
     let pruned_sum = prune_bucket(&mut sess.sum, cur);
     report.pruned += pruned_sum;
-    let mem_prune: Vec<usize> = sess
+    // mem 临时状态到期降历史层：标 expired、移出倒排（不作当前
+    // 事实检索），条目保留供过去式问题带标记注入与 inspect 可查。
+    let mem_expire: Vec<usize> = sess
         .mem
         .iter()
         .enumerate()
         .filter(|(_, item)| ephemeral_expired(item, cur))
         .map(|(i, _)| i)
         .collect();
-    report.pruned += mem_prune.len() as i64;
-    mi_remove_positions(sess, sid, &mem_prune);
+    report.pruned += mem_expire.len() as i64;
+    for &pos in &mem_expire {
+        let before = core_active(&sess.mem[pos]);
+        sess.mem[pos].state = "expired".to_string();
+        sess.mem[pos].expired_at = cur;
+        mi_core_adjust(sess, before, false);
+        if sess.mem_index.ready && sess.mem_index.ids.len() == sess.mem.len() {
+            let id = sess.mem_index.ids[pos];
+            let content = sess.mem[pos].c.clone();
+            idx_remove(sess, sid, mem_term_key(id), &content);
+        }
+    }
+    if !mem_expire.is_empty() {
+        prune_superseded(sess, sid);
+    }
 
     let mut sums = std::mem::take(&mut sess.sum);
     report.summaries_before = sums.len() as i64;
@@ -3219,6 +3318,30 @@ fn topic_front_love(content: &str) -> Option<String> {
 }
 
 pub fn extract_facts(content: &str) -> Vec<ExtractedFact> {
+    // 反转玩笑（AI 自述实测）：「黑色啊 我最讨厌了……才怪 其实我最喜欢
+    // 黑色了 逗你的」前半是假话，只抽才怪之后的真意；否则讨厌捕获
+    // 跨段把「怪 我最喜欢黑色了」抽成不喜欢造假记忆。仅当前半为
+    // 负向、后半为正向喜欢时才截断，「他会来才怪」类否定句不动。
+    let reversed;
+    let content = match content.find("才怪") {
+        Some(pos)
+            if ["讨厌", "不喜欢", "恨"]
+                .iter()
+                .any(|w| content[..pos].contains(w))
+                && ["喜欢", "爱"]
+                    .iter()
+                    .any(|w| content[pos..].contains(w)) =>
+        {
+            reversed = content[pos + "才怪".len()..]
+                .trim_start_matches([' ', '，', '。', '…'])
+                .trim_start_matches("其实")
+                .trim_end_matches("逗你的")
+                .trim()
+                .to_string();
+            reversed.as_str()
+        }
+        _ => content,
+    };
     let mut facts: Vec<ExtractedFact> = Vec::new();
     // 反讽忌口整句优先：命中即入不喜欢锚点，后续正向喜好抽取同对象抑制。
     let ironic_food = ironic_dislike_food(content);
@@ -3552,7 +3675,9 @@ pub fn extract_facts(content: &str) -> Vec<ExtractedFact> {
             facts.retain(|(cat, c, _, _)| {
                 !(cat == "喜好"
                     && !c.starts_with("关系：")
-                    && c.split('：').nth(1).map_or(false, |v| corr.contains(v.trim())))
+                    && c.split('：')
+                        .nth(1)
+                        .map_or(false, |v| corr.contains(v.trim())))
             });
         }
     }
@@ -3595,15 +3720,14 @@ pub fn extract_facts(content: &str) -> Vec<ExtractedFact> {
                     && !facts.iter().any(|(_, c, _, _)| {
                         c == &format!("喜好：{obj}")
                             || c == &format!("不喜欢：{obj}")
-                            || (c.starts_with("关系：") && c.contains(&format!("{verb}{obj}"))
-                                && RELATION_NOUNS.iter().any(|n| {
-                                    segment[..pos].contains(n) && c.contains(n)
-                                }))
+                            || (c.starts_with("关系：")
+                                && c.contains(&format!("{verb}{obj}"))
+                                && RELATION_NOUNS
+                                    .iter()
+                                    .any(|n| segment[..pos].contains(n) && c.contains(n)))
                     })
                 {
-                    let owner = RELATION_NOUNS
-                        .iter()
-                        .find(|n| segment[..pos].contains(**n));
+                    let owner = RELATION_NOUNS.iter().find(|n| segment[..pos].contains(**n));
                     let fact = match owner {
                         Some(n) => (
                             "关系".to_string(),
@@ -3630,7 +3754,11 @@ pub fn extract_facts(content: &str) -> Vec<ExtractedFact> {
         let disliked: Vec<String> = facts
             .iter()
             .filter(|(_, c, _, _)| c.starts_with("不喜欢："))
-            .map(|(_, c, _, _)| c.trim_start_matches("不喜欢：").trim_start_matches('吃').to_string())
+            .map(|(_, c, _, _)| {
+                c.trim_start_matches("不喜欢：")
+                    .trim_start_matches('吃')
+                    .to_string()
+            })
             .collect();
         if !disliked.is_empty() {
             facts.retain(|(cat, c, _, _)| {
@@ -3648,9 +3776,7 @@ pub fn extract_facts(content: &str) -> Vec<ExtractedFact> {
                 .take_while(|c| is_cjk(*c))
                 .take(8)
                 .collect();
-            if val.chars().count() >= 2
-                && !facts.iter().any(|(_, c, _, _)| c.contains(&val))
-            {
+            if val.chars().count() >= 2 && !facts.iter().any(|(_, c, _, _)| c.contains(&val)) {
                 facts.push(("职业".into(), format!("职业：{val}"), 8, TAU_CORE));
             }
             break;
@@ -4454,14 +4580,15 @@ pub fn store_memory(
 /// 1.0.31 B 融入 S3：superseded 保留上限裁剪（删最旧）；稳定 id 下
 /// 增量维护派生/倒排索引，不再全量重建。
 fn prune_superseded(sess: &mut SessionMemory, sid: &str) {
-    let total = sess.mem.iter().filter(|e| e.is_superseded()).count();
+    // 历史层（superseded+expired）共用保留上限，超限删最旧防膨胀。
+    let total = sess.mem.iter().filter(|e| e.is_history()).count();
     if total <= SUPERSEDED_KEEP_MAX {
         return;
     }
     let mut drop_left = total - SUPERSEDED_KEEP_MAX;
     let mut positions = Vec::new();
     for (i, e) in sess.mem.iter().enumerate() {
-        if e.is_superseded() && drop_left > 0 {
+        if e.is_history() && drop_left > 0 {
             positions.push(i);
             drop_left -= 1;
         }
@@ -4474,6 +4601,8 @@ fn prune_superseded(sess: &mut SessionMemory, sid: &str) {
 fn mi_supersede(sess: &mut SessionMemory, sid: &str, pos: usize) {
     let before = core_active(&sess.mem[pos]);
     sess.mem[pos].state = "superseded".to_string();
+    sess.mem[pos].expired_at = current_turn(sess);
+    sess.mem[pos].valid_until = 0;
     mi_core_adjust(sess, before, false);
     let id = sess.mem_index.ids[pos];
     let content = sess.mem[pos].c.clone();
@@ -4493,6 +4622,19 @@ pub fn store_memory_layered(
     store_memory_layered_origin(
         sess, sid, category, content, importance, tau, cur, src_id, false,
     );
+}
+
+/// 临时状态有效期策略：进行中状态（出差中/现住临时等 ephemeral）
+/// 设 valid_until=cur+TTL，到期降历史层；已结束状态是耐久当前
+/// 事实（「出差已结束」数万轮后仍须答得出），转活跃层无期限。
+fn ephemeral_policy(content: &str, tau: u8, cur: i64) -> (u8, i64) {
+    if content.starts_with("状态：") && content.contains("已结束") {
+        (TAU_ACTIVE, 0)
+    } else if tau == TAU_EPHEMERAL {
+        (TAU_EPHEMERAL, cur + EPHEMERAL_TTL_TURNS)
+    } else {
+        (tau, 0)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4529,6 +4671,7 @@ fn store_memory_layered_origin(
     } else {
         tau
     };
+    let (tau, valid_until) = ephemeral_policy(content, tau, cur);
     // 过敏 ↔ 偏好同对象单向压制（安全事实优先）：过敏入库删同对象
     // 偏好（手动锚点行落库侧受保护、删不掉，不在此删以免重载双存）；
     // 已有过敏时抽取的同对象喜好拒入，喜好永不顶掉过敏。
@@ -4538,7 +4681,7 @@ fn store_memory_layered_origin(
             let pref_key = k.replace(":过敏:", ":偏好:");
             let changed: Vec<usize> = mi_positions_by_key(sess, &pref_key)
                 .into_iter()
-                .filter(|&pos| sess.mem[pos].cat != "anchor" && !sess.mem[pos].is_superseded())
+                .filter(|&pos| sess.mem[pos].cat != "anchor" && !sess.mem[pos].is_history())
                 .collect();
             for pos in &changed {
                 // S3：同对象偏好标 superseded 保留可查，不再物理删除。
@@ -4551,7 +4694,7 @@ fn store_memory_layered_origin(
             let allergy_key = k.replace(":偏好:", ":过敏:");
             if mi_positions_by_key(sess, &allergy_key)
                 .iter()
-                .any(|&pos| !sess.mem[pos].is_superseded())
+                .any(|&pos| !sess.mem[pos].is_history())
             {
                 return;
             }
@@ -4564,7 +4707,7 @@ fn store_memory_layered_origin(
     if let Some(key) = key.as_deref() {
         let hits: Vec<usize> = mi_positions_by_key(sess, key)
             .into_iter()
-            .filter(|&pos| !sess.mem[pos].is_superseded())
+            .filter(|&pos| !sess.mem[pos].is_history())
             .collect();
         if !hits.is_empty() {
             // 手动锚点保护：恰写成「生日：X」格式的手动锚点不被任何
@@ -4626,6 +4769,14 @@ fn store_memory_layered_origin(
                     item.tau = TAU_EPHEMERAL;
                     item.layer = layer_name(TAU_EPHEMERAL).to_string();
                 }
+                // 已结束状态转活跃无期限；进行中状态刷新有效期。
+                if content.starts_with("状态：") && content.contains("已结束") {
+                    item.tau = TAU_ACTIVE;
+                    item.layer = layer_name(TAU_ACTIVE).to_string();
+                    item.valid_until = 0;
+                } else if valid_until > 0 {
+                    item.valid_until = valid_until;
+                }
                 item.title = make_title_card(&item.cat, &item.c);
                 item.lu = now();
                 ltp(item, cur);
@@ -4680,11 +4831,13 @@ fn store_memory_layered_origin(
             }
             let revived_pos = mi_positions_by_content(sess, content)
                 .into_iter()
-                .find(|&pos| sess.mem[pos].is_superseded());
+                .find(|&pos| sess.mem[pos].is_history());
             if let Some(pos) = revived_pos {
                 let (old_c, old_key, old_dims) = mi_snapshot(sess, pos);
                 let item = &mut sess.mem[pos];
                 item.state = String::new();
+                item.expired_at = 0;
+                item.valid_until = valid_until;
                 item.cat = category.to_string();
                 item.imp = new_imp;
                 item.tau = new_tau;
@@ -4700,6 +4853,7 @@ fn store_memory_layered_origin(
                 mi_core_adjust(sess, false, after_core);
             } else {
                 let mut entry = Entry::new_memory(category, content, new_imp, cur);
+                entry.valid_until = valid_until;
                 entry.tau = new_tau;
                 entry.layer = layer_name(new_tau).to_string();
                 entry.src_ids = merged_src;
@@ -4775,7 +4929,7 @@ fn store_memory_layered_origin(
     cand_positions.sort_unstable();
     let mut revived: Option<usize> = None;
     for pos in cand_positions {
-        if sess.mem[pos].is_superseded() {
+        if sess.mem[pos].is_history() {
             // S3 翻回旧值：同文 superseded 条目复活（不另存同文双条，
             // 落库按 content 同步会互相吞没）；其余 superseded 不参与去重。
             if revived.is_none()
@@ -4785,6 +4939,15 @@ fn store_memory_layered_origin(
                 let (old_c, old_key, old_dims) = mi_snapshot(sess, pos);
                 let item = &mut sess.mem[pos];
                 item.state = String::new();
+                item.expired_at = 0;
+                item.valid_until = valid_until;
+                if content.starts_with("状态：") && content.contains("已结束") {
+                    item.tau = TAU_ACTIVE;
+                    item.layer = layer_name(TAU_ACTIVE).to_string();
+                } else if tau == TAU_EPHEMERAL {
+                    item.tau = TAU_EPHEMERAL;
+                    item.layer = layer_name(TAU_EPHEMERAL).to_string();
+                }
                 item.cat = category.to_string();
                 item.imp = item.imp.max(importance);
                 item.title = make_title_card(category, content);
@@ -4834,6 +4997,14 @@ fn store_memory_layered_origin(
                 item.title = make_title_card(&item.cat, &item.c);
             }
             item.imp = item.imp.max(importance);
+            if valid_until > 0 {
+                item.valid_until = valid_until; // 重复提及续期临时状态
+            }
+            if content.starts_with("状态：") && content.contains("已结束") {
+                item.tau = TAU_ACTIVE;
+                item.layer = layer_name(TAU_ACTIVE).to_string();
+                item.valid_until = 0;
+            }
             // 压测 B10：去重命中也补溯源（旧条目 src_ids 为空时靠重复提及回填）。
             merge_src_ids(item, src_id);
             if tau == TAU_CORE && item.tau != TAU_CORE && (can_core || item.imp >= 9) {
@@ -4852,6 +5023,7 @@ fn store_memory_layered_origin(
     let mut entry = Entry::new_memory(category, content, importance, cur);
     // 压测 B10：抽取入库写来源 raw id，落库为 memories.source_message_ids。
     merge_src_ids(&mut entry, src_id);
+    entry.valid_until = valid_until;
     entry.tau = effective_tau(sess, tau, importance);
     entry.layer = layer_name(entry.tau).to_string();
     entry.vec_cache = vec_c;
@@ -4940,6 +5112,9 @@ fn search_comp(
     let mut scored: Vec<(f64, Hit)> = Vec::new();
 
     for (i, entry) in sess.sum.iter().enumerate() {
+        if entry.is_history() {
+            continue;
+        }
         if !candidates.is_empty() && !candidates.contains(&sum_term_key(i)) {
             continue;
         }
@@ -4962,7 +5137,7 @@ fn search_comp(
     }
     let mem_indexed = sess.mem_index.ready && sess.mem_index.ids.len() == sess.mem.len();
     for (i, entry) in sess.mem.iter().enumerate() {
-        if entry.is_superseded() {
+        if entry.is_history() {
             continue;
         }
         if mem_indexed
@@ -5124,7 +5299,7 @@ pub fn retrieve_text(
     if !hits.is_empty() {
         for hit in &hits {
             for item in sess.sum.iter_mut().chain(sess.mem.iter_mut()) {
-                if !item.is_superseded() && item.c == hit.content {
+                if !item.is_history() && item.c == hit.content {
                     ltp(item, cur);
                     item.lu = now();
                 }
@@ -5734,18 +5909,83 @@ impl Memory {
             // raw 原文/摘要命中照旧全文）；其余活跃/临时记忆以标题卡填满
             // 三层预算剩余（活跃在前、临时最后裁）。superseded 旧值永不注入。
             let budget = clamp_token_budget(token_budget);
+            // 冲突三档修复：历史层旧值同源派生的活跃条目（如改主意
+            // 消息同时抽出的「情绪：灰色顺眼多了」）是旧值的重复
+            // 影子，任何问题下都不再注入——旧值只许以 [已过期]
+            // 历史层在过去式问题出现。同源但不同话题的条目保留。
+            let history_srcs: std::collections::HashSet<i64> = session
+                .mem
+                .iter()
+                .filter(|e| e.is_history())
+                .flat_map(|e| e.src_ids.iter().copied())
+                .filter(|id| *id > 0)
+                .collect();
+            let stale_contents: std::collections::HashSet<String> = session
+                .mem
+                .iter()
+                .chain(session.sum.iter())
+                .filter(|e| {
+                    !e.is_history()
+                        && e.src_ids.iter().any(|id| history_srcs.contains(id))
+                        && session.mem.iter().filter(|h| h.is_history()).any(|h| {
+                            h.src_ids.iter().any(|id| e.src_ids.contains(id))
+                                && query_overlap(&e.c, &h.c) >= 1
+                                && e.c.split('：').next() != h.c.split('：').next()
+                        })
+                })
+                .map(|e| e.c.clone())
+                .collect();
+            // 过去式问题将注入的历史条目（同下方历史层口径先算，
+            // 供当前值置顶判定同槽标签）。
+            let past_history_labels: Vec<String> = if is_past_query(query) {
+                session
+                    .mem
+                    .iter()
+                    .filter(|e| {
+                        e.is_history()
+                            && crate::owner::entry_allowed_for_query(e, query)
+                            && query_overlap(query, &e.c) >= 1
+                    })
+                    .filter_map(|e| e.c.split('：').next().map(str::to_string))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            // 当前值置顶：过去式问题（如「以前喜欢的颜色现在还喜欢
+            // 吗」）同槽当前锚点排第一并标 [当前]，模型不再在
+            // 三档值间选中间档。
+            let pin_current = |e: &Entry| -> bool {
+                !past_history_labels.is_empty()
+                    && e.c
+                        .split('：')
+                        .next()
+                        .is_some_and(|l| past_history_labels.iter().any(|h| h == l))
+                    && query_overlap(query, &e.c) >= 1
+            };
             let mut anchor_entries: Vec<&Entry> = session
                 .mem
                 .iter()
                 .chain(session.sum.iter())
-                .filter(|e| e.tau == TAU_CORE && !e.is_superseded() && !e.c.trim().is_empty() && crate::owner::entry_allowed_for_query(e, query))
+                .filter(|e| {
+                    e.tau == TAU_CORE
+                        && !e.is_history()
+                        && !e.c.trim().is_empty()
+                        && !stale_contents.contains(&e.c)
+                        && crate::owner::entry_allowed_for_query(e, query)
+                })
                 .collect();
-            anchor_entries.sort_by(|a, b| (b.imp, b.k, b.ts).cmp(&(a.imp, a.k, a.ts)));
+            anchor_entries.sort_by(|a, b| {
+                (pin_current(b), b.imp, b.k, b.ts).cmp(&(pin_current(a), a.imp, a.k, a.ts))
+            });
             // (全文, 标题卡)；命中展开的锚点去掉其标题卡，只注全文一份。
             let mut anchor_cards: Vec<(String, String)> = Vec::new();
             for e in anchor_entries {
                 if seen_text.insert(e.c.clone()) {
-                    let title = e.title_card();
+                    let title = if pin_current(e) {
+                        format!("当前值·{}", e.title_card())
+                    } else {
+                        e.title_card()
+                    };
                     seen_text.insert(title.clone());
                     anchor_cards.push((e.c.clone(), title));
                 }
@@ -5760,6 +6000,9 @@ impl Memory {
             let mut expanded_anchor_contents: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
             for hit in &hits {
+                if stale_contents.contains(&hit.content) {
+                    continue; // 旧值同源影子：只许 [已过期] 历史层出现
+                }
                 if session
                     .deleted
                     .iter()
@@ -5823,14 +6066,31 @@ impl Memory {
                 .mem
                 .iter()
                 .filter(|e| {
-                    !e.is_superseded()
+                    !e.is_history()
                         && crate::owner::entry_allowed_for_query(e, query)
                         && e.tau != TAU_CORE
                         && !e.c.trim().is_empty()
+                        && !stale_contents.contains(&e.c)
                         && !seen_text.contains(&e.c)
                 })
                 .collect();
-            title_entries.sort_by(|a, b| (b.imp, b.k, b.lu, b.ts).cmp(&(a.imp, a.k, a.lu, a.ts)));
+            // 状态条目与问题同话题时置顶标题卡：「还在出差吗」须先
+            // 注入「状态：出差已结束」，不得被近期填充标题挤出预算。
+            let status_pin = |e: &Entry| -> bool {
+                e.cat == "状态"
+                    && ["出差", "旅行", "住院", "休假", "加班"]
+                        .iter()
+                        .any(|k| query.contains(k) && e.c.contains(k))
+            };
+            title_entries.sort_by(|a, b| {
+                (status_pin(b), b.imp, b.k, b.lu, b.ts).cmp(&(
+                    status_pin(a),
+                    a.imp,
+                    a.k,
+                    a.lu,
+                    a.ts,
+                ))
+            });
             let mut active_titles: Vec<String> = Vec::new();
             let mut ephemeral_titles: Vec<String> = Vec::new();
             for e in title_entries {
@@ -5857,12 +6117,52 @@ impl Memory {
                 }
             }
 
+            // 历史层注入（过期类修复）：仅过去式问题（以前/原来/曾经…)
+            // 提权注入同话题旧值，带 [已过期] 标记、上限 HISTORY_INJECT_MAX
+            // 条；非过去式问题不注入，预算先保当前事实、旧值不污染
+            // 当前答案（冲突类不变量）。owner/墓碑过滤同当前层。
+            let mut history_titles: Vec<String> = Vec::new();
+            if is_past_query(query) {
+                let mut hist: Vec<(usize, &Entry)> = session
+                    .mem
+                    .iter()
+                    .filter(|e| {
+                        e.is_history()
+                            && !e.c.trim().is_empty()
+                            && crate::owner::entry_allowed_for_query(e, query)
+                            && !session
+                                .deleted
+                                .iter()
+                                .any(|d| d.chars().count() >= 2 && e.c.contains(d.as_str()))
+                    })
+                    .map(|e| (query_overlap(query, &e.c), e))
+                    .filter(|(ov, _)| *ov >= 1)
+                    .collect();
+                hist.sort_by(|a, b| {
+                    (b.0, b.1.expired_at, b.1.imp).cmp(&(a.0, a.1.expired_at, a.1.imp))
+                });
+                for (_, e) in hist.into_iter().take(HISTORY_INJECT_MAX) {
+                    let src = e
+                        .src_ids
+                        .iter()
+                        .rev()
+                        .find(|id| **id > 0)
+                        .map(|id| format!("（源{id}）"))
+                        .unwrap_or_default();
+                    let line = format!("[已过期] {}{src}", e.title_card());
+                    if seen_text.insert(line.clone()) {
+                        history_titles.push(line);
+                    }
+                }
+            }
+
             let mut ranked: Vec<(f64, String)> = session
                 .sum
                 .iter()
                 .filter(|entry| {
                     entry.tau != TAU_CORE
-                        && !entry.is_superseded()
+                        && !entry.is_history()
+                        && !stale_contents.contains(&entry.c)
                         // P0：摘要独立注入路径同样过 owner 硬过滤
                         && crate::owner::entry_allowed_for_query(entry, query)
                         && crate::owner::free_text_allowed_for_query(&entry.c, query)
@@ -5936,12 +6236,19 @@ impl Memory {
                     .unwrap_or_default()
             };
             let anchors_used: usize = anchors.iter().map(|a| est_tokens(a)).sum();
+            // 预算先保当前：展开+锚点之后，过去式问题的历史层提权
+            // 于活跃/临时标题卡之前（已限条数），其余情况无历史组。
             let mut title_groups = fit_groups(
-                vec![(active_titles, 0, false), (ephemeral_titles, 0, false)],
+                vec![
+                    (history_titles, 0, false),
+                    (active_titles, 0, false),
+                    (ephemeral_titles, 0, false),
+                ],
                 budget.saturating_sub(expanded_used + anchors_used),
             )
             .into_iter();
             let mut relevant = expanded;
+            relevant.extend(title_groups.next().unwrap_or_default());
             relevant.extend(title_groups.next().unwrap_or_default());
             relevant.extend(title_groups.next().unwrap_or_default());
             let summaries = fit_groups(

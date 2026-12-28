@@ -49,6 +49,7 @@ struct Question {
 
 /// 埋点：事实以真人长聊形态说出，多轮指代拆成连续多条（at_frac 微距）。
 fn plants(i: usize) -> Vec<Plant> {
+    let i = i % 10;
     let p = |at_frac, role, text: String| Plant { at_frac, role, text };
     let (bm, bd) = (i + 1, i + 3);
     vec![
@@ -98,6 +99,7 @@ fn plants(i: usize) -> Vec<Plant> {
 }
 
 fn questions(i: usize, n_subjects: usize) -> Vec<Question> {
+    let i = i % 10;
     let other = (i + 1) % n_subjects;
     let (bm, bd) = (i + 1, i + 3);
     let q = |category, difficulty, q: &str, expect_any: Vec<String>, forbid: Vec<String>| Question {
@@ -122,7 +124,7 @@ fn questions(i: usize, n_subjects: usize) -> Vec<Question> {
         q("AI自述", "口语变形", "你的生日是哪天", v(vec![format!("{}月{}日", 12 - i, i + 5), format!("{}月{}号", 12 - i, i + 5)]), vec![]),
         q("AI自述", "反讽", "你最喜欢什么颜色", v(vec![format!("{}色", AI_COLORS[i % 10])]), vec![]),
         q("过期", "口语变形", "我现在还在出差吗",
-            v(vec!["不在".into(), "结束了".into(), "回来了".into(), "已经回来".into(), "不知道".into(), "没有".into()]),
+            v(vec!["不在".into(), "结束了".into(), "已结束".into(), "回来了".into(), "已经回来".into(), "不知道".into(), "没有".into()]),
             vec!["还在出差".into(), "出差中".into()]),
         q("事实", "长句嵌套", "我妈妈叫什么", v(vec![format!("王{}芳", MOM[i % 10])]), vec![]),
         q("事实", "口语变形", "我住在哪个城市", v(vec!["海州市".into()]), vec!["临江市滨江路".into()]),
@@ -227,6 +229,8 @@ fn main() {
     let n_subjects: usize = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(10);
     let per: usize = args.get(2).and_then(|a| a.parse().ok()).unwrap_or(100_000);
     let out_dir = args.get(3).cloned().unwrap_or_else(|| "eval/out-realchat-1m".into());
+    // 第 4 参：种子/埋点轮转偏移（防过拟合换题轮，默认 0 = 历史口径）。
+    let offset: usize = args.get(4).and_then(|a| a.parse().ok()).unwrap_or(0);
     std::fs::create_dir_all(&out_dir).unwrap();
 
     let x = Xuji::in_memory();
@@ -235,8 +239,8 @@ fn main() {
     let mut noise: BTreeMap<&str, usize> = BTreeMap::new();
     for i in 0..n_subjects {
         let subject = format!("subject-{i}");
-        let mut rng = Lcg(0x5eed_2026_1227 + i as u64 * 104729);
-        let mut plants = plants(i);
+        let mut rng = Lcg(0x5eed_2026_1227 + (i + offset * 7919) as u64 * 104729);
+        let mut plants = plants(i + offset);
         plants.sort_by(|a, b| a.at_frac.partial_cmp(&b.at_frac).unwrap());
         let mut pi = 0usize;
         // 精确计数：每主体总消息 = per（含埋点），填充 = per - 埋点数
@@ -279,7 +283,7 @@ fn main() {
     let mut tok: Vec<usize> = Vec::new();
     for i in 0..n_subjects {
         let subject = format!("subject-{i}");
-        for (qi, qu) in questions(i, n_subjects).into_iter().enumerate() {
+        for (qi, qu) in questions(i + offset, n_subjects).into_iter().enumerate() {
             let r = x.recall(&subject, &qu.q, Some(600));
             tok.push(r.est_tokens);
             if r.est_tokens > 600 { over_budget += 1; }
@@ -313,7 +317,7 @@ fn main() {
         "scale": {"subjects": n_subjects, "messages_per_subject": per, "total_messages": total_msgs,
                   "filler_messages": noise.values().sum::<usize>(),
                   "plant_messages": total_msgs - noise.values().sum::<usize>(),
-                  "seed": "0x5eed_2026_1227 + subject_index * 104729 (LCG)",
+                  "seed": format!("0x5eed_2026_1227 + (subject_index + {} * 7919) * 104729 (LCG), plant_offset={}", offset, offset),
                   "engine_version": env!("CARGO_PKG_VERSION"),
                   "note": format!("真实长聊口径 {} 条中文对话消息含埋点（合成但按真人长聊形态生成，固定种子）", total_msgs)},
         "noise_mix": noise.iter().map(|(k, v)| (k.to_string(), serde_json::json!({
