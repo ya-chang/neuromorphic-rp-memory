@@ -88,6 +88,9 @@ pub struct EntryView {
     /// 来源原文列表（与 src_ids 对应）。
     #[serde(default)]
     pub sources: Vec<SourceView>,
+    /// PR-002 owner 归属：user/assistant/person:<称谓>/unknown。
+    #[serde(default)]
+    pub owner: String,
 }
 
 fn one_f64() -> f64 {
@@ -159,6 +162,61 @@ impl Xuji {
         }
     }
 
+    /// LLM 混合抽取（用户显式开启才调用；默认 record() 零 Token）。
+    /// 规则先行入库，LLM 只提候选，经确定性裁决后走既有冲突槽位提交；
+    /// LLM 失败回退规则结果，不阻塞、不丢已入库事实。
+    pub fn record_llm_assisted<P: crate::extraction::LlmProvider>(
+        &self,
+        subject: &str,
+        role: &str,
+        text: &str,
+        provider: P,
+    ) -> (RecordReport, crate::extraction_llm::LlmStats) {
+        let report = self.record(subject, role, text);
+        let mut stats = crate::extraction_llm::LlmStats::default();
+        let input = crate::extraction::ExtractionInput {
+            text: text.to_string(),
+            event_id: None,
+            speaker_hint: role.to_string(),
+        };
+        let extractor = crate::extraction_llm::LlmExtractor { provider };
+        stats.llm_calls = 1;
+        let (result, latency) = crate::extraction_llm::timed_extract(&extractor, &input);
+        stats.llm_latency_ms = latency;
+        match result {
+            Ok(cands) => {
+                stats.candidates = cands.len();
+                let (accepted, rejected) =
+                    crate::extraction_llm::adjudicate(cands, &input);
+                stats.rejected = rejected;
+                stats.accepted = accepted.len();
+                if !accepted.is_empty() {
+                    self.mem.mutate_session(subject, |sess| {
+                        let cur = current_turn(sess);
+                        for c in &accepted {
+                            let (cat, content) = candidate_to_entry(c);
+                            store_memory_layered(
+                                sess,
+                                subject,
+                                &cat,
+                                &content,
+                                c.importance,
+                                crate::memory::TAU_ACTIVE,
+                                cur,
+                                None,
+                            );
+                        }
+                    });
+                }
+            }
+            Err(_) => {
+                stats.llm_failures = 1;
+                stats.fell_back_to_rule = true;
+            }
+        }
+        (report, stats)
+    }
+
     /// 按预算装配注入文本 + 溯源账。budget 默认 600，钳制 200–2000。
     pub fn recall(&self, subject: &str, query: &str, budget: Option<usize>) -> RecallReport {
         let budget = budget.unwrap_or(TOKEN_BUDGET);
@@ -215,14 +273,34 @@ impl Xuji {
     /// 删除一条记忆（按 inspect 给出的 id）。只作用于该主体。
     pub fn forget(&self, subject: &str, entry_id_str: &str) -> bool {
         self.mem.mutate_session(subject, |sess| {
-            let before = sess.mem.len();
-            sess.mem.retain(|e| entry_id(e) != entry_id_str);
-            if sess.mem.len() != before {
-                rebuild_index(sess, subject);
-                true
-            } else {
-                false
+            let deleted: Vec<String> = sess
+                .mem
+                .iter()
+                .filter(|e| entry_id(e) == entry_id_str)
+                .map(|e| e.c.clone())
+                .collect();
+            if deleted.is_empty() {
+                return false;
             }
+            // 删除级联：活跃条目 + 摘要引用 + 墓碑（索引重建、标题卡随条目消失）
+            sess.mem.retain(|e| entry_id(e) != entry_id_str);
+            for content in &deleted {
+                let core = content
+                    .split('：')
+                    .nth(1)
+                    .unwrap_or(content)
+                    .trim()
+                    .trim_end_matches(['。', '！', '？'])
+                    .to_string();
+                if core.chars().count() >= 2 {
+                    sess.sum.retain(|e| !e.c.contains(&core));
+                    if !sess.deleted.contains(&core) {
+                        sess.deleted.push(core);
+                    }
+                }
+            }
+            rebuild_index(sess, subject);
+            true
         })
     }
 
@@ -271,6 +349,7 @@ impl Xuji {
                         created_at: e.ts,
                         last_turn: e.lr,
                         sources,
+                        owner: crate::owner::entry_owner(e).0,
                     }
                 })
                 .collect();
@@ -280,6 +359,37 @@ impl Xuji {
                 summaries: sess.sum.len(),
                 raw_messages: sess.raw.len(),
             }
+        })
+    }
+
+    /// PR-002：该主体全部 Fact 视图（owner + Provenance 文本区间）。
+    /// 区间在来源原文中定位证据子串；定位不到则区间为 None（不捏造）。
+    pub fn inspect_facts(&self, subject: &str) -> Vec<crate::domain::Fact> {
+        self.mem.mutate_session(subject, |sess| {
+            sess.mem
+                .iter()
+                .map(|e| {
+                    let mut f = crate::domain::Fact::from_legacy_entry(subject, e);
+                    for prov in f.provenance.iter_mut() {
+                        if let Some(id) = prov.event_id {
+                            if let Some(raw) = sess.raw.iter().find(|m| m.id == id) {
+                                // 证据值部分在原文中定位（取冒号后值或全文）
+                                let needle = e.c.split('：').nth(1).unwrap_or(&e.c).trim();
+                                if !needle.is_empty() {
+                                    if let Some(pos) = raw.c.find(needle) {
+                                        let start = raw.c[..pos].chars().count() as u32;
+                                        prov.start_offset = Some(start);
+                                        prov.end_offset =
+                                            Some(start + needle.chars().count() as u32);
+                                        prov.evidence_text = needle.to_string();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    f
+                })
+                .collect()
         })
     }
 
@@ -328,4 +438,31 @@ impl Xuji {
         });
         Ok(n)
     }
+}
+
+
+/// 候选 → 条目形态（确定性）：第三方加关系前缀，AI 加 AI· 前缀。
+fn candidate_to_entry(c: &crate::domain::CandidateFact) -> (String, String) {
+    let text = c.memory_text.trim().to_string();
+    if c.owner_hint.0 == "assistant" {
+        let t = if text.starts_with("AI·") { text } else { format!("AI·{text}") };
+        return ("AI自述".into(), t);
+    }
+    if let Some(who) = c.owner_hint.0.strip_prefix("person:") {
+        if text.starts_with("关系：") {
+            return ("关系".into(), text);
+        }
+        return ("关系".into(), format!("关系：{who}·{text}"));
+    }
+    let cat = match c.predicate.name.as_str() {
+        "likes" => "喜好",
+        "dislikes_or_allergy" => "忌口",
+        "birthday" => "生日",
+        "lives_in" => "地点",
+        "profession" => "职业",
+        "relationship" => "关系",
+        "event" => "事件",
+        _ => "anchor",
+    };
+    (cat.into(), text)
 }

@@ -359,6 +359,10 @@ pub struct Entry {
     /// 旧数据为空，注入时懒生成（title_card()）。摘要条目留空。
     #[serde(default)]
     pub title: String,
+    /// PR-002 owner 归属（user/assistant/person:<称谓>/unknown）。
+    /// 旧数据为空，读取时由 owner::infer_owner 确定性推断。
+    #[serde(default)]
+    pub owner: String,
     /// 去重扫描的 embedding 缓存（派生数据不落库；c 变更处必须清空）。
     /// 高干扰评测实测：无缓存时每条新事实对全部存量重算 embed+判别词，
     /// 写入随条目数超线性变慢（1万条10.4秒量级且持续恶化）。
@@ -393,6 +397,7 @@ impl Clone for Entry {
             method: self.method.clone(),
             tokens: self.tokens,
             title: self.title.clone(),
+            owner: self.owner.clone(),
             vec_cache: Vec::new(),
             disc_cache: None,
             key_cache: None,
@@ -460,6 +465,7 @@ impl Entry {
             method: String::new(),
             tokens: None,
             title: make_title_card(category, content),
+            owner: crate::owner::infer_owner(category, content).0,
             vec_cache: Vec::new(),
             disc_cache: None,
             key_cache: None,
@@ -508,6 +514,7 @@ impl Entry {
             method: "local".to_string(),
             tokens: None,
             title: String::new(),
+            owner: String::new(),
             vec_cache: Vec::new(),
             disc_cache: None,
             key_cache: None,
@@ -537,6 +544,8 @@ pub struct SessionMemory {
     /// mem 结构（增删/改文）后须调 rebuild_index，与倒排索引同契约；
     /// 纯追加会被 ensure_mem_index 自动补索引。
     pub mem_index: MemIndex,
+    /// 删除墓碑（核心值）：forget 后摘要/raw 命中含此值不得复活注入。
+    pub deleted: Vec<String>,
 }
 
 /// mem 条目派生索引：把写入路径的冲突/过敏/去重全表扫描换成
@@ -627,6 +636,7 @@ impl MemoryStore for InMemoryStore {
             mem: sess.mem.clone(),
             index: Default::default(),
             mem_index: Default::default(),
+            deleted: sess.deleted.clone(),
         };
         self.sessions
             .write()
@@ -852,10 +862,41 @@ pub fn fact_is_ai_subject(category: &str, content: &str) -> bool {
 /// 手动锚点（cat=anchor）由 store 层保护，抽取事实不得顶掉。
 pub fn fact_conflict_key(category: &str, content: &str, _importance: i32) -> Option<String> {
     let text = content.trim();
-    let subject = if fact_is_ai_subject(category, text) {
+    // PR-003 冲突槽位 (subject, owner, predicate)：owner 进键，
+    // 不同 owner 永不同槽。subject 命名空间由会话隔离保证。
+    let owner = crate::owner::infer_owner(category, text);
+    let subject_owned;
+    let subject = if owner.0 == "assistant" {
         "ai"
-    } else {
+    } else if owner.0 == "user" {
         "user"
+    } else {
+        subject_owned = owner.0.clone();
+        &subject_owned
+    };
+    // 第三方改标形态「关系：妹妹·喜好：颜色是苹果」解包内层标签入槽
+    let unwrapped;
+    let text = if let Some(rest) = text.strip_prefix("关系：") {
+        if let Some((_, inner)) = rest.split_once('·') {
+            unwrapped = inner.to_string();
+            &unwrapped
+        } else if let Some(noun) = crate::owner::RELATION_NOUNS
+            .iter()
+            .find(|n| rest.starts_with(**n))
+        {
+            // 动词形态「关系：妹妹喜欢颜色是蓝色」→ 内层「喜好：颜色是蓝色」
+            let after = &rest[noun.len()..];
+            if let Some(pos) = after.find("喜欢") {
+                unwrapped = format!("喜好：{}", &after[pos + "喜欢".len()..]);
+                &unwrapped
+            } else {
+                text
+            }
+        } else {
+            text
+        }
+    } else {
+        text
     };
     let body = text.strip_prefix("AI·").unwrap_or(text);
     let (label, value) = body.split_once('：')?;
@@ -3084,6 +3125,21 @@ fn extract_trip_place(segment: &str, kind: &str) -> Option<String> {
 /// 对象前置（X我可太爱了…别加）。否定尾巴后不得带新对象（「爱香菜，
 /// 千万别放辣椒」忌的是辣椒，不得翻香菜）；「别忘了多放/别少放」不命中。
 fn ironic_dislike_food(content: &str) -> Option<String> {
+    // 呵呵+夸张正向（太好吃/太爱X了）无别放形态同样是反讽
+    if content.contains("呵呵") && (content.contains("太好吃") || content.contains("太爱")) {
+        for marker in ["太爱", "最爱"] {
+            if let Some(pos) = content.find(marker) {
+                let food: String = content[pos + marker.len()..]
+                    .chars()
+                    .take_while(|c| is_cjk(*c) && !"了啦啊".contains(*c))
+                    .take(4)
+                    .collect();
+                if !food.is_empty() {
+                    return Some(food);
+                }
+            }
+        }
+    }
     if !["别放", "别加", "别给我放", "别给我加"]
         .iter()
         .any(|w| content.contains(w))
@@ -3378,6 +3434,10 @@ pub fn extract_facts(content: &str) -> Vec<ExtractedFact> {
         if ["如果", "要是", "假如", "梦到", "梦见"]
             .iter()
             .any(|w| segment.starts_with(w))
+            // 对抗3：不确定表达不确认为事实（允许拒绝记忆）
+            || ["我可能", "可能下", "可能要", "也许", "或许", "打算", "计划"]
+                .iter()
+                .any(|w| segment.contains(w))
         {
             facts.truncate(seg_fact_start);
         } else {
@@ -3476,6 +3536,128 @@ pub fn extract_facts(content: &str) -> Vec<ExtractedFact> {
         }
         if let Some(noun) = relation_in(segment) {
             last_relation = Some(noun.to_string());
+        }
+    }
+    // 对抗1：更正归属「其实我说的是我妹妹喜欢苹果」——撤掉先前用户同值事实
+    if let Some(pos) = content.find("其实我说的是") {
+        let corr = &content[pos..];
+        if RELATION_NOUNS.iter().any(|n| corr.contains(n)) {
+            facts.retain(|(cat, c, _, _)| {
+                !(cat == "喜好"
+                    && !c.starts_with("关系：")
+                    && c.split('：').nth(1).map_or(false, |v| corr.contains(v.trim())))
+            });
+        }
+    }
+    // 对抗8：更正值「不对，是粉色」——替换先前同类喜好值
+    for marker in ["不对，是", "不对是", "说错了，是", "更正一下，是"] {
+        if let Some(pos) = content.find(marker) {
+            let rest = &content[pos + marker.len()..];
+            let val: String = rest
+                .chars()
+                .take_while(|c| is_cjk(*c) || c.is_ascii_alphanumeric())
+                .take(12)
+                .collect();
+            if val.chars().count() >= 2 {
+                if let Some(f) = facts
+                    .iter_mut()
+                    .rev()
+                    .find(|(cat, c, _, _)| cat == "喜好" && c.starts_with("喜好："))
+                {
+                    let old = f.1.clone();
+                    let prefix = if old.contains("颜色是") {
+                        "喜好：颜色是"
+                    } else {
+                        "喜好："
+                    };
+                    f.1 = format!("{prefix}{val}");
+                }
+            }
+            break;
+        }
+    }
+    // 对抗4：单字偏好对象（猫/狗/茶）规则层长度过滤会吞，补抽
+    for segment in &segments {
+        for (verb, dislike) in [("不喜欢", true), ("喜欢", false)] {
+            if let Some(pos) = segment.find(verb) {
+                let obj: String = segment[pos + verb.len()..]
+                    .chars()
+                    .take_while(|c| is_cjk(*c))
+                    .collect();
+                if obj.chars().count() == 1
+                    && !facts.iter().any(|(_, c, _, _)| {
+                        c == &format!("喜好：{obj}")
+                            || c == &format!("不喜欢：{obj}")
+                            || (c.starts_with("关系：") && c.contains(&format!("{verb}{obj}"))
+                                && RELATION_NOUNS.iter().any(|n| {
+                                    segment[..pos].contains(n) && c.contains(n)
+                                }))
+                    })
+                {
+                    let owner = RELATION_NOUNS
+                        .iter()
+                        .find(|n| segment[..pos].contains(**n));
+                    let fact = match owner {
+                        Some(n) => (
+                            "关系".to_string(),
+                            format!("关系：{n}{verb}{obj}"),
+                            6,
+                            TAU_ACTIVE,
+                        ),
+                        None if segment[..pos].contains('我') => (
+                            "喜好".to_string(),
+                            format!("{}：{obj}", if dislike { "不喜欢" } else { "喜好" }),
+                            8,
+                            TAU_CORE,
+                        ),
+                        None => continue,
+                    };
+                    facts.push(fact);
+                }
+                break;
+            }
+        }
+    }
+    // 反讽无别放形态：呵呵+夸张正向与同消息先行不喜欢矛盾时，正向是反话
+    if content.contains("呵呵") {
+        let disliked: Vec<String> = facts
+            .iter()
+            .filter(|(_, c, _, _)| c.starts_with("不喜欢："))
+            .map(|(_, c, _, _)| c.trim_start_matches("不喜欢：").trim_start_matches('吃').to_string())
+            .collect();
+        if !disliked.is_empty() {
+            facts.retain(|(cat, c, _, _)| {
+                !(cat == "喜好"
+                    && c.starts_with("喜好：")
+                    && disliked.iter().any(|d| c.contains(d.as_str())))
+            });
+        }
+    }
+    // 职业补抽：职业是X / 在X工作（规则层地点形态会吞）
+    for marker in ["我的职业是", "职业是"] {
+        if let Some(pos) = content.find(marker) {
+            let val: String = content[pos + marker.len()..]
+                .chars()
+                .take_while(|c| is_cjk(*c))
+                .take(8)
+                .collect();
+            if val.chars().count() >= 2
+                && !facts.iter().any(|(_, c, _, _)| c.contains(&val))
+            {
+                facts.push(("职业".into(), format!("职业：{val}"), 8, TAU_CORE));
+            }
+            break;
+        }
+    }
+    if let Some(pos) = content.find("在").filter(|_| content.contains("工作")) {
+        if let Some(end) = content[pos..].find("工作") {
+            let place = &content[pos + "在".len()..pos + end];
+            if (2..=8).contains(&place.chars().count())
+                && place.chars().all(is_cjk)
+                && !facts.iter().any(|(_, c, _, _)| c.contains(place))
+            {
+                facts.push(("工作".into(), format!("工作：在{place}工作"), 8, TAU_CORE));
+            }
         }
     }
     // 改标后可能与先前 AI 事实同文，去重保留首条。
@@ -4533,7 +4715,7 @@ fn store_memory_layered_origin(
         .collect();
     // 锚点上限裁决须在借用 sess.mem 前算好（压测 B9）。
     let can_core = effective_tau(sess, TAU_CORE, importance.max(0)) == TAU_CORE || importance >= 9;
-    let ai_subject = fact_is_ai_subject(category, content);
+    let new_owner = crate::owner::infer_owner(category, content);
     let new_disc = discriminators(content);
     // 去重候选生成（精确剪枝，语义与全表扫描一致）：同文条目走内容
     // hash；cos≥0.80 的条目必与新向量高能量维度子集共享至少一维
@@ -4591,7 +4773,7 @@ fn store_memory_layered_origin(
             // 落库按 content 同步会互相吞没）；其余 superseded 不参与去重。
             if revived.is_none()
                 && sess.mem[pos].c == content
-                && fact_is_ai_subject(&sess.mem[pos].cat, &sess.mem[pos].c) == ai_subject
+                && crate::owner::entry_owner(&sess.mem[pos]) == new_owner
             {
                 let (old_c, old_key, old_dims) = mi_snapshot(sess, pos);
                 let item = &mut sess.mem[pos];
@@ -4614,7 +4796,7 @@ fn store_memory_layered_origin(
         }
         // 1.0.22 主体隔离去重：用户事实与 AI 自述永不互吞（同生日不同主体
         // 是两条事实）；同主体内仍走语义去重 + LTP + 溯源合并。
-        if fact_is_ai_subject(&sess.mem[pos].cat, &sess.mem[pos].c) != ai_subject {
+        if crate::owner::entry_owner(&sess.mem[pos]) != new_owner {
             continue;
         }
         // 去重判别词守卫：仅差名字/数字/星期/极性的近似句不得合并。
@@ -5537,7 +5719,7 @@ impl Memory {
                 .mem
                 .iter()
                 .chain(session.sum.iter())
-                .filter(|e| e.tau == TAU_CORE && !e.is_superseded() && !e.c.trim().is_empty())
+                .filter(|e| e.tau == TAU_CORE && !e.is_superseded() && !e.c.trim().is_empty() && crate::owner::entry_allowed_for_query(e, query))
                 .collect();
             anchor_entries.sort_by(|a, b| (b.imp, b.k, b.ts).cmp(&(a.imp, a.k, a.ts)));
             // (全文, 标题卡)；命中展开的锚点去掉其标题卡，只注全文一份。
@@ -5559,6 +5741,18 @@ impl Memory {
             let mut expanded_anchor_contents: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
             for hit in &hits {
+                if session
+                    .deleted
+                    .iter()
+                    .any(|d| d.chars().count() >= 2 && hit.content.contains(d.as_str()))
+                {
+                    continue; // 删除墓碑：派生路径不复活
+                }
+                if hit.kind == "memory"
+                    && !crate::owner::content_allowed_for_query("", &hit.content, query)
+                {
+                    continue; // PR-002 owner 硬过滤：第三方/unknown 不注入
+                }
                 let is_anchor = anchor_contents.contains(&hit.content);
                 if is_anchor && hit.content.chars().count() <= TITLE_CARD_CHAR_CAP {
                     continue; // 标题卡已含全部信息，不重复展开
@@ -5605,6 +5799,7 @@ impl Memory {
                 .iter()
                 .filter(|e| {
                     !e.is_superseded()
+                        && crate::owner::entry_allowed_for_query(e, query)
                         && e.tau != TAU_CORE
                         && !e.c.trim().is_empty()
                         && !seen_text.contains(&e.c)
@@ -5640,7 +5835,13 @@ impl Memory {
             let mut ranked: Vec<(f64, String)> = session
                 .sum
                 .iter()
-                .filter(|entry| entry.tau != TAU_CORE && !entry.is_superseded())
+                .filter(|entry| {
+                    entry.tau != TAU_CORE
+                        && !entry.is_superseded()
+                        && !session.deleted.iter().any(|d| {
+                            d.chars().count() >= 2 && entry.c.contains(d.as_str())
+                        })
+                })
                 .map(|entry| {
                     (
                         entry.imp as f64 + entry.k as f64 * 0.05,

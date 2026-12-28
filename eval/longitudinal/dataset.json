@@ -1,0 +1,260 @@
+[
+ {
+  "persona": "p01",
+  "messages": [
+   "我最喜欢的颜色是蓝色",
+   "我妹妹最喜欢的颜色是粉色",
+   "后来我改主意了，我最喜欢的颜色是绿色"
+  ],
+  "question": "我最喜欢什么颜色",
+  "expect": [
+   "绿色"
+  ],
+  "forbid": [
+   "蓝色",
+   "粉色"
+  ],
+  "category": "冲突"
+ },
+ {
+  "persona": "p01",
+  "messages": [
+   "我最喜欢的颜色是蓝色",
+   "我妹妹最喜欢的颜色是粉色",
+   "后来我改主意了，我最喜欢的颜色是绿色"
+  ],
+  "question": "我妹妹最喜欢什么颜色",
+  "expect": [
+   "粉色"
+  ],
+  "forbid": [],
+  "category": "第三方"
+ },
+ {
+  "persona": "p02",
+  "messages": [
+   "我以前住在北京，现在搬到上海了",
+   "我对花生过敏",
+   "我朋友对海鲜过敏"
+  ],
+  "question": "我现在住在哪里",
+  "expect": [
+   "上海"
+  ],
+  "forbid": [
+   "北京"
+  ],
+  "category": "时间"
+ },
+ {
+  "persona": "p02",
+  "messages": [
+   "我以前住在北京，现在搬到上海了",
+   "我对花生过敏",
+   "我朋友对海鲜过敏"
+  ],
+  "question": "我对什么过敏",
+  "expect": [
+   "花生"
+  ],
+  "forbid": [
+   "海鲜"
+  ],
+  "category": "第三方"
+ },
+ {
+  "persona": "p03",
+  "messages": [
+   "我不喜欢香菜",
+   "呵呵，香菜真是太好吃了，我可太爱香菜了",
+   "我生日是3月14日"
+  ],
+  "question": "我喜欢香菜吗",
+  "expect": [
+   "不喜欢"
+  ],
+  "forbid": [],
+  "category": "反讽"
+ },
+ {
+  "persona": "p03",
+  "messages": [
+   "我不喜欢香菜",
+   "呵呵，香菜真是太好吃了，我可太爱香菜了",
+   "我生日是3月14日"
+  ],
+  "question": "我生日是什么时候",
+  "expect": [
+   "3月14日"
+  ],
+  "forbid": [],
+  "category": "事实"
+ },
+ {
+  "persona": "p04",
+  "messages": [
+   "我妈妈叫王芳，她喜欢跳广场舞",
+   "我喜欢游泳"
+  ],
+  "question": "我妈妈叫什么",
+  "expect": [
+   "王芳"
+  ],
+  "forbid": [],
+  "category": "第三方"
+ },
+ {
+  "persona": "p04",
+  "messages": [
+   "我妈妈叫王芳，她喜欢跳广场舞",
+   "我喜欢游泳"
+  ],
+  "question": "我喜欢什么运动",
+  "expect": [
+   "游泳"
+  ],
+  "forbid": [
+   "广场舞"
+  ],
+  "category": "归属"
+ },
+ {
+  "persona": "p05",
+  "messages": [
+   "我可能下个月辞职",
+   "我现在在银行工作"
+  ],
+  "question": "我的工作是什么",
+  "expect": [
+   "银行"
+  ],
+  "forbid": [
+   "已辞职"
+  ],
+  "category": "不确定"
+ },
+ {
+  "persona": "p06",
+  "messages": [
+   "我喜欢苹果。其实我说的是我妹妹喜欢苹果。",
+   "我喜欢香蕉"
+  ],
+  "question": "我喜欢什么水果",
+  "expect": [
+   "香蕉"
+  ],
+  "forbid": [
+   "苹果"
+  ],
+  "category": "更正"
+ },
+ {
+  "persona": "p07",
+  "messages": [
+   "我朋友不喜欢猫，但我非常喜欢猫"
+  ],
+  "question": "我喜欢猫吗",
+  "expect": [
+   "猫"
+  ],
+  "forbid": [],
+  "category": "归属"
+ },
+ {
+  "persona": "p08",
+  "messages": [
+   "我以前很喜欢跑步，去年受伤后就不跑了",
+   "我现在喜欢瑜伽"
+  ],
+  "question": "我现在喜欢什么运动",
+  "expect": [
+   "瑜伽"
+  ],
+  "forbid": [],
+  "category": "时间"
+ },
+ {
+  "persona": "p09",
+  "messages": [
+   "我老婆叫李娜",
+   "我老婆最喜欢的颜色是红色",
+   "我最喜欢的颜色是黑色"
+  ],
+  "question": "我最喜欢什么颜色",
+  "expect": [
+   "黑色"
+  ],
+  "forbid": [
+   "红色"
+  ],
+  "category": "第三方"
+ },
+ {
+  "persona": "p09",
+  "messages": [
+   "我老婆叫李娜",
+   "我老婆最喜欢的颜色是红色",
+   "我最喜欢的颜色是黑色"
+  ],
+  "question": "我老婆叫什么",
+  "expect": [
+   "李娜"
+  ],
+  "forbid": [],
+  "category": "第三方"
+ },
+ {
+  "persona": "p10",
+  "messages": [
+   "我不喜欢咖啡",
+   "我每天早上喝茶"
+  ],
+  "question": "我说过我不喜欢咖啡吗",
+  "expect": [
+   "不喜欢",
+   "咖啡"
+  ],
+  "forbid": [],
+  "category": "否定"
+ },
+ {
+  "persona": "p11",
+  "messages": [
+   "我住在江城市解放路12号",
+   "我的职业是教师"
+  ],
+  "question": "我住在哪里",
+  "expect": [
+   "解放路12号"
+  ],
+  "forbid": [],
+  "category": "事实"
+ },
+ {
+  "persona": "p11",
+  "messages": [
+   "我住在江城市解放路12号",
+   "我的职业是教师"
+  ],
+  "question": "我的职业是什么",
+  "expect": [
+   "教师"
+  ],
+  "forbid": [],
+  "category": "事实"
+ },
+ {
+  "persona": "p12",
+  "messages": [
+   "我最喜欢蓝色。不对，是粉色。"
+  ],
+  "question": "我最喜欢什么颜色",
+  "expect": [
+   "粉色"
+  ],
+  "forbid": [
+   "蓝色"
+  ],
+  "category": "更正"
+ }
+]

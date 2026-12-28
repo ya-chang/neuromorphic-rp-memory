@@ -10,7 +10,11 @@
 //! [`memory::MemoryStore`]，默认内存实现与 JSON 文件实现（[`store_json`]）。
 
 pub mod api;
+pub mod domain;
+pub mod extraction;
+pub mod extraction_llm;
 pub mod memory;
+pub mod owner;
 pub mod store_json;
 
 pub use api::{
