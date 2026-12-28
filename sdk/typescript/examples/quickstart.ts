@@ -22,6 +22,7 @@ check("health", health.ok, health);
 await xuji.record("lin", "user", "我生日是3月14日，我住在临江市滨江路12号");
 await xuji.record("lin", "user", "我搬家了，现在住在海州市中山路88号");
 
+// recall 注入经 owner 硬过滤；原始对话历史不在此返回、未经 owner 过滤，勿当安全记忆直拼
 const r = await xuji.recall("lin", "我生日是哪天，我住在哪里");
 console.log("注入文本:\n" + r.injection);
 check("recall 含生日", r.injection.includes("3月14"), r);

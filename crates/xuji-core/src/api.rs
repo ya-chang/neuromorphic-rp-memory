@@ -260,6 +260,8 @@ impl Xuji {
     }
 
     /// 按预算装配注入文本 + 溯源账。budget 默认 600，钳制 200–2000。
+    /// 返回的 injection/summaries 均经 owner 硬过滤；本接口不暴露
+    /// recent_messages（原始历史未经 owner 过滤，见 MemoryContext）。
     pub fn recall(&self, subject: &str, query: &str, budget: Option<usize>) -> RecallReport {
         let budget = budget.unwrap_or(TOKEN_BUDGET);
         let ctx = self

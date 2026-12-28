@@ -27,7 +27,9 @@ await xuji.record("lin", "user", "我生日是3月14日，我住在临江市滨�
 await xuji.record("lin", "user", "我搬家了，现在住在海州市中山路88号");
 
 const r = await xuji.recall("lin", "我生日是哪天，我住在哪里");
-console.log(r.injection); // 拼进 system prompt；r.lines 是逐行溯源账
+console.log(r.injection); // 经 owner 硬过滤，可拼进 system prompt；r.lines 是逐行溯源账
+// 注意：宿主自备的原始对话历史未经 owner 过滤（含第三方事实原文），
+// 不是安全过滤后的记忆，勿与 injection 不加区分地直拼。
 
 const id = await xuji.remember("lin", "每周五晚上和妈妈视频", "core");
 await xuji.forget("lin", id);

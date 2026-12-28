@@ -5683,6 +5683,9 @@ impl Memory {
         })
     }
 
+    /// 取上下文。注意返回的 `recent_messages` 是未经 owner 过滤的
+    /// 原始对话历史（见 [`MemoryContext`] 安全边界），其余三段才是
+    /// 过滤后的记忆注入。
     pub fn context(&self, query: &str) -> MemoryContext {
         self.context_with_budget(query, TOKEN_BUDGET)
     }
@@ -5950,8 +5953,9 @@ impl Memory {
             .unwrap_or_default();
             // P0 最终注入门：锚点/相关/摘要全部再过一道统一 owner
             // 硬过滤，任何派生路径（标题卡/raw/摘要）不得绕过。
-            // recent_messages 是逐字对话历史而非记忆注入，宿主自控，
-            // 不在此过滤（见 docs/ARCHITECTURE.md 删除与注入语义）。
+            // recent_messages 是未经 owner 过滤的逐字原始对话历史，
+            // 不是安全过滤后的记忆注入，宿主自控、勿直拼当记忆用
+            // （边界见 MemoryContext 文档与 docs/ARCHITECTURE.md）。
             let gate = |lines: Vec<String>| -> Vec<String> {
                 lines
                     .into_iter()

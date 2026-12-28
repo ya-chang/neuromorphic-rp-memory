@@ -142,3 +142,33 @@ fn forget_scope_fact_only_vs_erase_source() {
         "EraseSource removes raw + entry: {pkg}"
     );
 }
+
+#[test]
+fn recent_messages_is_unfiltered_raw_history_boundary() {
+    // 边界锁定：MemoryContext 三段记忆经 owner 硬过滤，
+    // recent_messages 是未经 owner 过滤的逐字原始历史（含第三方原文）。
+    // 宿主不得把整个 MemoryContext 当安全记忆直拼（见 MemoryContext 文档）。
+    use xuji_core::{InMemoryStore, Memory};
+    let m = Memory::with_store(InMemoryStore::new());
+    m.record_for("s1", "user", "我喜欢粉色");
+    m.record_for("s1", "user", "我妹妹喜欢芒果");
+    m.record_for("s1", "user", "我朋友对花生过敏");
+    let ctx = m.context_with_budgets_for("s1", "我喜欢什么", 600, 200);
+    let filtered = [
+        ctx.core_anchors.join("\n"),
+        ctx.relevant_memories.join("\n"),
+        ctx.summaries.join("\n"),
+    ]
+    .join("\n");
+    assert!(!filtered.contains("芒果"), "filtered leak: {filtered}");
+    assert!(!filtered.contains("花生"), "filtered leak: {filtered}");
+    // 原始历史逐字保留、未过滤——这是已声明的边界，不是注入泄漏
+    let recent = ctx.recent_messages.join("\n");
+    assert!(recent.contains("我妹妹喜欢芒果"), "recent verbatim: {recent}");
+    assert!(recent.contains("我朋友对花生过敏"), "recent verbatim: {recent}");
+    // 六动词 recall 不暴露 recent，只返回过滤后注入
+    let x = Xuji::in_memory();
+    x.record("s1", "user", "我喜欢粉色，我妹妹喜欢芒果");
+    let r = x.recall("s1", "我喜欢什么", None);
+    assert!(!r.injection.contains("芒果"), "recall leak: {}", r.injection);
+}

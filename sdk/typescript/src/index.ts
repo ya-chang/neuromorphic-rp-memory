@@ -172,7 +172,11 @@ export class XujiClient {
     return this.request("POST", "/v1/record", { subject, role, text });
   }
 
-  /** 按预算装配注入文本 + 溯源账。budget 默认 600，钳制 200–2000。 */
+  /**
+   * 按预算装配注入文本 + 溯源账。budget 默认 600，钳制 200–2000。
+   * injection/summaries 经 owner 硬过滤，可拼进 prompt；本 SDK 不返回
+   * 原始对话历史。宿主自备的对话历史未经 owner 过滤，勿当安全记忆直拼。
+   */
   recall(subject: string, query: string, budget?: number): Promise<RecallReport> {
     return this.request("POST", "/v1/recall", { subject, query, budget });
   }

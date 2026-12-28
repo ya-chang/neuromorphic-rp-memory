@@ -51,6 +51,9 @@ cargo run --release -p xuji-http -- --port 8787 --data-dir ./data
   `{id, role, text}`（原文已轮转清理时 text 为空串）。新字段均为
   向后兼容新增，旧客户端忽略即可。
 - `import` 覆盖目标主体现有记忆；落点以 `subject` 参数为准，包内 subject 不决定落点。
+- `recall` 的 `injection`/`summaries` 均经 owner 硬过滤（第三方事实默认
+  不注入）；本 API 不返回原始对话历史。Rust 引擎 `MemoryContext` 的
+  `recent_messages` 是未经 owner 过滤的逐字原始历史，宿主勿当安全记忆直拼。
 
 ## 错误
 
@@ -71,3 +74,10 @@ cargo run --release -p xuji-http -- --port 8787 --data-dir ./data
 零新依赖的 std 实现：HTTP/1.1 子集，Content-Length 请求体、
 `Connection: close` 响应，每连接一线程。不支持 chunked 上传、keep-alive、
 TLS 与压缩——定位是本机/局域网本地服务；要上公网请置于反向代理之后。
+
+## 已知限制
+
+- 第三方指代粗糙：查询含「他/她」即放行第三方事实，多名第三方并存时
+  可能同时展开多人的事实；长期由查询实体解析解决。
+- `EraseSource` 只擦除来源原文整条，同源其他派生事实仍保留（失去
+  原始来源），不级联删除；需逐条 `forget`。
