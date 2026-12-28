@@ -444,7 +444,10 @@ impl Fact {
         } else {
             FactStatus::Current
         };
-        let provenance = if entry.src_ids.is_empty() {
+        // P1：已落盘的真实 Provenance（LLM/规则）优先，不降格为 Migration。
+        let provenance = if !entry.prov.is_empty() {
+            entry.prov.clone()
+        } else if entry.src_ids.is_empty() {
             vec![Provenance {
                 event_id: None,
                 start_offset: None,

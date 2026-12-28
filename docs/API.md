@@ -29,7 +29,7 @@ cargo run --release -p xuji-http -- --port 8787 --data-dir ./data
 | `POST /v1/record` | `{subject, role, text}` | `{subject, extracted, total_entries, raw_messages}` |
 | `POST /v1/recall` | `{subject, query, budget?}` | `{subject, injection, lines[], est_tokens, budget, summaries[]}` |
 | `POST /v1/remember` | `{subject, text, layer?}` | `{subject, entry_id}` |
-| `POST /v1/forget` | `{subject, entry_id}` | `{subject, forgotten}` |
+| `POST /v1/forget` | `{subject, entry_id}` | `{subject, forgotten}`（事实遗忘 FactOnly：raw 原文保留；原始擦除走 Rust API `forget_with_scope(EraseSource)`） |
 | `GET /v1/inspect?subject=` | 查询参数 | `{subject, entries[], summaries, raw_messages}` |
 | `POST /v1/export` | `{subject}` | 资产包 `{format:"xuji-export", version, subject, …}` |
 | `POST /v1/import` | `{subject, package}` | `{subject, imported_entries}` |

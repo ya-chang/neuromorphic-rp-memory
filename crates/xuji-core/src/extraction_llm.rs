@@ -146,7 +146,18 @@ pub fn adjudicate(candidates: Vec<CandidateFact>, input: &ExtractionInput) -> (V
             .provenance
             .iter()
             .all(|p| !p.evidence_text.is_empty() && input.text.contains(&p.evidence_text));
-        if c.validate().is_err() || !evidence_ok || c.requires_review() {
+        // P0 owner 交叉验证：规则侧独立识别证据主体，与 LLM hint
+        // 一致才提交；不一致或规则无法确定 → unknown/review 拒绝。
+        // 模型自报 owner/confidence 不能决定归属（妹妹事实伪装 user 必拒）。
+        let owner_ok = c.provenance.iter().all(|p| {
+            crate::owner::rule_owner_of_evidence(&p.evidence_text, &input.speaker_hint)
+                .map(|rule_owner| rule_owner == c.owner_hint)
+                .unwrap_or(false)
+        });
+        // memory_text 形态与 hint 矛盾亦拒（如文本是关系：妹妹…却报 user）
+        let text_owner = crate::owner::infer_owner("", &c.memory_text);
+        let text_ok = text_owner.0 == "user" || text_owner == c.owner_hint;
+        if c.validate().is_err() || !evidence_ok || !owner_ok || !text_ok || c.requires_review() {
             rejected += 1;
             continue;
         }
@@ -285,6 +296,21 @@ mod tests {
         assert_eq!(rejected, 2, "fabricated evidence + unknown rejected");
         assert_eq!(ok[0].owner_hint.0, "person:妹妹");
         assert!(ok[0].provenance[0].start_offset.is_some());
+    }
+
+    #[test]
+    fn owner_spoofing_rejected_by_cross_validation() {
+        // 对抗：owner=user 但 evidence 是妹妹的事实 → 必须拒绝
+        let out = r#"{"facts":[
+          {"owner":"user","predicate":"likes","object":"苹果","evidence":"我妹妹喜欢苹果","confidence":0.99,"memory_text":"喜好：苹果"},
+          {"owner":"user","predicate":"dislikes_or_allergy","object":"花生","evidence":"对花生过敏","confidence":0.99,"memory_text":"忌口：花生"},
+          {"owner":"person:妹妹","predicate":"likes","object":"苹果","evidence":"我妹妹喜欢苹果","confidence":0.95,"memory_text":"关系：妹妹喜欢苹果"}
+        ]}"#;
+        let cands = parse_candidates(out, &input()).unwrap();
+        let (ok, rejected) = adjudicate(cands, &input());
+        assert_eq!(ok.len(), 1, "only correctly-attributed sister fact");
+        assert_eq!(rejected, 2, "spoofed user + subjectless evidence rejected");
+        assert_eq!(ok[0].owner_hint.0, "person:妹妹");
     }
 
     #[test]

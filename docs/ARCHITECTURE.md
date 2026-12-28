@@ -14,16 +14,26 @@ sdk/typescript/     TypeScript SDK（xuji-memory，零运行时依赖）
 
 | 动词 | 说明 |
 |---|---|
-| `record(subject, role, text)` | 记录一轮对话，本地抽取事实入库 |
+| `record(subject, role, text)` | 记录一轮对话，本地规则抽取入库（零 Token） |
+| `record_llm_assisted(subject, role, text, provider)` | LLM 混合抽取（用户开关，默认关；见下） |
 | `recall(subject, query, budget)` | 按预算装配注入文本 + 逐行溯源账（默认 600，钳制 200–2000） |
 | `remember(subject, text, layer)` | 手动钉一条记忆（core/active/ephemeral） |
-| `forget(subject, entry_id)` | 按 id 删除一条（只作用于该主体） |
+| `forget(subject, entry_id)` | 事实遗忘（FactOnly，默认）：删条目/派生+墓碑，raw 保留 |
+| `forget_with_scope(..., EraseSource)` | 原始擦除：另删来源 raw，导出不含原文 |
 | `inspect(subject)` | 列全部条目（含已被替代的旧值，标明状态与来源原文） |
 | `export(subject)` / `import(subject, package)` | 资产迁移（JSON 包，不含密钥；落点以参数 subject 为准） |
 
 ## 写入：零 Token 本地抽取
 
-`record` 不调 LLM。本地规则从对话文本抽结构化条目：事实（生日/住址/职业）、
+`record` 不调 LLM，零 Token。`record_llm_assisted` 是用户显式开启的
+混合抽取：规则先行，LLM 只提 `CandidateFact` 候选（无 id/status/
+subject 字段，物理上决定不了归属/覆盖/删除/生效）；提交前经确定性
+裁决——证据必须原文子串、规则侧独立识别证据主体与 LLM owner hint
+交叉验证（不一致/无法确定进 unknown 拒绝）、冲突走既有槽位；
+Provenance（event_id/文本区间/extractor/confidence）落盘到条目，
+`inspect`/`inspect_facts` 显示 LLM 来源。LLM 失败回退规则结果。
+
+本地规则从对话文本抽结构化条目：事实（生日/住址/职业）、
 偏好、约定、临时状态、关系、AI 自述。口语形态（省略主语、错别字「生曰」、
 多轮指代、反讽讨厌）有专门抽取路径，真实长聊口径评测见 [EVAL.md](EVAL.md)。
 
@@ -61,7 +71,22 @@ sdk/typescript/     TypeScript SDK（xuji-memory，零运行时依赖）
    裁剪——临时层先裁、低权重活跃层其次、锚点最后。聊一百万条，
    注入量不涨。
 
-原文永不删除（注入封顶、原文可溯源），条目 `sources[]` 回指来源消息。
+原文默认保留（注入封顶、原文可溯源），条目 `sources[]` 回指来源消息。
+
+## owner 硬过滤与删除语义（2.0）
+
+`subject`（记忆命名空间）与 `owner`（事实描述谁）分离。召回最终
+注入前统一硬过滤：锚点/标题卡/raw 原文命中/摘要全部过同一道门，
+第三方事实仅查询明确指向该第三方才展开，unknown 永不注入；
+`recent_messages` 是逐字对话历史而非记忆注入，宿主自控不过滤。
+
+删除分两档：`forget` = 事实遗忘（条目+摘要引用+索引+标题卡清除、
+墓碑防派生路径复活，raw 保留）；`forget_with_scope(EraseSource)`
+另删来源 raw 整条（可能含同句其他事实），导出不再含原文。
+
+Fact 模型为渐进迁移：`Fact`/`CandidateFact`/`Provenance` 已落地
+治理与投影（`inspect_facts`），实际读写仍以旧 `Entry` 为存储载体，
+未全面迁移到 Fact 存储——这是裁剪版的既定节奏，不提前重构。
 
 ## 主体隔离
 

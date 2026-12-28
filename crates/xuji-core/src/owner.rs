@@ -92,6 +92,91 @@ pub fn content_allowed_for_query(category: &str, content: &str, query: &str) -> 
     query_allows_owner(query, &infer_owner(category, content))
 }
 
+/// 第三方事实谓词：称谓作主语 + 这些谓词 = 该第三方的事实。
+/// 「妈妈叫王芳」是用户的人际事实（叫不在表内），不算第三方事实。
+const FACT_PREDICATES: &[&str] = &[
+    "喜欢", "爱吃", "爱喝", "讨厌", "过敏", "住在", "居住", "工作", "学习",
+    "生日", "职业", "怕", "想要", "觉得", "认为", "吃", "喝", "是", "在",
+    "·", "：", "的",
+];
+
+/// 在一个分句里找第三方主语称谓：「(我)妹妹喜欢…」「朋友对花生过敏」
+/// 「妹妹的生日…」「关系：妹妹·…」。称谓须在分句前部作主语，
+/// 谓词紧随（允许「对/很/也/最/不」等短副词间隔）。
+pub fn third_party_subject(segment: &str) -> Option<&'static str> {
+    let seg = segment.trim().trim_start_matches(['[', '【']);
+    // 去掉注入行标签 [原文·活跃3] / [标题·核心] 与「关系：」前缀
+    let seg = match seg.find(']') {
+        Some(i) if seg.starts_with('[') => seg[i + 1..].trim(),
+        _ => seg,
+    };
+    let seg = seg.strip_prefix("关系：").unwrap_or(seg);
+    let seg = seg
+        .strip_prefix("我的")
+        .or_else(|| seg.strip_prefix('我'))
+        .unwrap_or(seg);
+    for noun in RELATION_NOUNS {
+        if *noun == "听说" || *noun == "公司" {
+            continue;
+        }
+        if let Some(after) = seg.strip_prefix(noun) {
+            // 「朋友对花生过敏」：对 + 对象 + 过敏/喜欢
+            if after.starts_with('对')
+                && ["过敏", "喜欢", "讨厌", "怕"].iter().any(|p| after.contains(p))
+            {
+                return Some(noun);
+            }
+            let after = after.trim_start_matches(['很', '也', '最', '不', '都', '还']);
+            if FACT_PREDICATES.iter().any(|p| after.starts_with(p)) {
+                return Some(noun);
+            }
+        }
+    }
+    None
+}
+
+/// 自由文本（raw 原文 / summary 摘要 / 标题卡行）owner 硬过滤：
+/// 任一分句含第三方主语事实且查询未明确指向该第三方 → 整段不注入。
+/// 宁可少注（混合分句整段丢弃），不让第三方事实经 raw/summary 绕过。
+pub fn free_text_allowed_for_query(text: &str, query: &str) -> bool {
+    for segment in text.split(['。', '；', ';', '，', ',', '、', '\n']) {
+        if let Some(noun) = third_party_subject(segment) {
+            let owner = EntityId(format!("person:{noun}"));
+            if !query_allows_owner(query, &owner) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// 规则侧独立识别证据主体（LLM owner 交叉验证用，P0）：
+/// - 第三方称谓主语 → person:<称谓>
+/// - 「我…」→ 说话者（user/assistant 按 speaker_hint）
+/// - 无主语 / 他她指代 / 无法确定 → None（进 unknown/review，不强行归属）
+pub fn rule_owner_of_evidence(evidence: &str, speaker_hint: &str) -> Option<EntityId> {
+    let ev = evidence.trim();
+    if ev.is_empty() {
+        return None;
+    }
+    for segment in ev.split(['。', '；', ';', '，', ',', '、', '\n']) {
+        if let Some(noun) = third_party_subject(segment) {
+            return Some(EntityId(format!("person:{noun}")));
+        }
+    }
+    if ev.starts_with("AI·") || ev.starts_with("AI自述") {
+        return Some(EntityId::assistant());
+    }
+    if ev.starts_with('我') {
+        return Some(if speaker_hint == "assistant" {
+            EntityId::assistant()
+        } else {
+            EntityId::user()
+        });
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,6 +188,26 @@ mod tests {
         assert_eq!(infer_owner("关系", "关系：妹妹·喜好：苹果").0, "person:妹妹");
         assert_eq!(infer_owner("关系", "关系：妈妈叫王芳").0, "user");
         assert_eq!(infer_owner("关系", "关系：朋友·过敏：花生").0, "person:朋友");
+    }
+
+    #[test]
+    fn free_text_third_party_blocked_unless_queried() {
+        assert!(!free_text_allowed_for_query("我妹妹喜欢芒果", "我喜欢什么水果"));
+        assert!(!free_text_allowed_for_query("我朋友对花生过敏", "我对什么过敏"));
+        assert!(!free_text_allowed_for_query("摘要：妹妹喜欢芒果，朋友对花生过敏", "我喜欢什么"));
+        assert!(free_text_allowed_for_query("我妹妹喜欢芒果", "我妹妹喜欢什么"));
+        assert!(free_text_allowed_for_query("我喜欢粉色", "我喜欢什么颜色"));
+        assert!(free_text_allowed_for_query("关系：妈妈叫王芳", "我妈妈叫什么"));
+        assert!(free_text_allowed_for_query("我和朋友去吃火锅", "我吃过什么"));
+    }
+
+    #[test]
+    fn rule_owner_of_evidence_cross_check() {
+        assert_eq!(rule_owner_of_evidence("我妹妹喜欢苹果", "user").unwrap().0, "person:妹妹");
+        assert_eq!(rule_owner_of_evidence("我喜欢苹果", "user").unwrap().0, "user");
+        assert_eq!(rule_owner_of_evidence("我生日是6月6日", "assistant").unwrap().0, "assistant");
+        assert!(rule_owner_of_evidence("喜欢苹果", "user").is_none());
+        assert!(rule_owner_of_evidence("她喜欢苹果", "user").is_none());
     }
 
     #[test]

@@ -16,3 +16,129 @@ fn third_party_not_injected_by_default_but_expands_on_explicit_query() {
     assert!(facts.iter().all(|f| !f.provenance.is_empty()));
     assert!(facts.iter().any(|f| f.provenance.iter().any(|p| p.start_offset.is_some())));
 }
+
+#[test]
+fn third_party_not_leaked_via_raw_or_summary() {
+    // P0 对抗：第三方事实经 raw 原文命中 / summary 摘要注入不得绕过
+    let x = Xuji::in_memory();
+    x.record("s1", "user", "我喜欢粉色");
+    x.record("s1", "user", "我妹妹喜欢芒果");
+    x.record("s1", "user", "我朋友对花生过敏");
+    for q in ["我喜欢什么水果", "芒果", "我对什么过敏", "花生"] {
+        let r = x.recall("s1", q, None);
+        assert!(!r.injection.contains("芒果"), "raw leak q={q}: {}", r.injection);
+        assert!(!r.injection.contains("花生"), "raw leak q={q}: {}", r.injection);
+        assert!(
+            r.summaries.iter().all(|s| !s.contains("芒果") && !s.contains("花生")),
+            "summary leak q={q}: {:?}",
+            r.summaries
+        );
+    }
+    // 查询明确指向第三方时可展开
+    let exp = x.recall("s1", "我妹妹喜欢什么水果", None);
+    assert!(exp.injection.contains("芒果"), "explicit: {}", exp.injection);
+
+    // 摘要桶直注：导入含第三方事实的 summary，用户查询不得注入
+    let y = Xuji::in_memory();
+    let pkg = serde_json::json!({
+        "format": "xuji-export", "version": 1, "subject": "s2", "persona": "",
+        "raw": [{"id": 1, "r": "user", "c": "我妹妹喜欢芒果，我朋友对花生过敏", "ts": 1}],
+        "sum": [{"c": "妹妹喜欢芒果，朋友对花生过敏", "cat": "", "tau": 1, "imp": 9, "state": "done"}],
+        "mem": []
+    });
+    y.import("s2", &pkg).unwrap();
+    let r = y.recall("s2", "我喜欢什么水果", None);
+    assert!(!r.injection.contains("芒果"), "imported raw/sum leak: {}", r.injection);
+    assert!(
+        r.summaries.iter().all(|s| !s.contains("芒果") && !s.contains("花生")),
+        "imported summary leak: {:?}",
+        r.summaries
+    );
+}
+
+struct FakeProvider(&'static str);
+impl xuji_core::extraction::LlmProvider for FakeProvider {
+    fn generate_structured(
+        &self,
+        _prompt: &str,
+    ) -> Result<String, xuji_core::extraction::ExtractionError> {
+        Ok(self.0.to_string())
+    }
+}
+
+#[test]
+fn llm_owner_spoof_rejected_and_provenance_persisted() {
+    // P0 对抗：LLM 把妹妹事实报成 user → 拒绝，不进用户记忆
+    let x = Xuji::in_memory();
+    let spoof = r#"{"facts":[{"owner":"user","predicate":"likes","object":"苹果","evidence":"我妹妹喜欢苹果","confidence":0.99,"memory_text":"喜好：苹果"}]}"#;
+    let (_, stats) = x.record_llm_assisted("s", "user", "我妹妹喜欢苹果", FakeProvider(spoof));
+    assert_eq!(stats.accepted, 0, "spoofed owner must be rejected");
+    assert_eq!(stats.rejected, 1);
+    let facts = x.inspect_facts("s");
+    assert!(
+        facts.iter().all(|f| !(f.owner_id.0 == "user" && f.memory_text.contains("苹果"))),
+        "sister fact must not become user fact: {:?}",
+        facts.iter().map(|f| (&f.owner_id.0, &f.memory_text)).collect::<Vec<_>>()
+    );
+
+    // P1：正确归属的 LLM 候选落盘 Provenance，inspect 显示 LLM 来源+区间
+    let good = r#"{"facts":[{"owner":"user","predicate":"likes","object":"西瓜","evidence":"我喜欢西瓜","confidence":0.93,"memory_text":"喜好：西瓜"}]}"#;
+    let (_, stats) = x.record_llm_assisted("s", "user", "我喜欢西瓜", FakeProvider(good));
+    assert_eq!(stats.accepted, 1);
+    let facts = x.inspect_facts("s");
+    let f = facts
+        .iter()
+        .find(|f| f.memory_text.contains("西瓜"))
+        .expect("watermelon fact");
+    let p = f
+        .provenance
+        .iter()
+        .find(|p| p.extractor == xuji_core::domain::ExtractorKind::Llm)
+        .expect("LLM provenance persisted, not Migration");
+    assert!(p.event_id.is_some(), "event_id bound");
+    assert_eq!(p.evidence_text, "我喜欢西瓜");
+    assert_eq!((p.start_offset, p.end_offset), (Some(0), Some(5)));
+    assert!((p.confidence - 0.93).abs() < 0.001);
+    // EntryView 同步可见
+    let view = x.inspect("s");
+    assert!(view.entries.iter().any(|e| e
+        .provenance
+        .iter()
+        .any(|p| p.extractor == xuji_core::domain::ExtractorKind::Llm)));
+}
+
+#[test]
+fn forget_scope_fact_only_vs_erase_source() {
+    // P1 删除语义：FactOnly 保留 raw；EraseSource 擦除来源原文
+    let x = Xuji::in_memory();
+    x.record("s", "user", "我喜欢西瓜");
+    let id = x
+        .inspect("s")
+        .entries
+        .iter()
+        .find(|e| e.content.contains("西瓜"))
+        .map(|e| e.id.clone())
+        .expect("entry");
+    assert!(x.forget("s", &id));
+    let pkg = x.export("s");
+    assert!(
+        pkg.to_string().contains("我喜欢西瓜"),
+        "FactOnly keeps raw for provenance"
+    );
+
+    let y = Xuji::in_memory();
+    y.record("s", "user", "我喜欢西瓜");
+    let id = y
+        .inspect("s")
+        .entries
+        .iter()
+        .find(|e| e.content.contains("西瓜"))
+        .map(|e| e.id.clone())
+        .expect("entry");
+    assert!(y.forget_with_scope("s", &id, xuji_core::ForgetScope::EraseSource));
+    let pkg = y.export("s");
+    assert!(
+        !pkg.to_string().contains("西瓜"),
+        "EraseSource removes raw + entry: {pkg}"
+    );
+}

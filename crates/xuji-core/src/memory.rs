@@ -363,6 +363,10 @@ pub struct Entry {
     /// 旧数据为空，读取时由 owner::infer_owner 确定性推断。
     #[serde(default)]
     pub owner: String,
+    /// P1 Provenance 落盘：LLM/规则抽取来源（event_id/区间/extractor/
+    /// confidence）。旧数据为空，inspect 时按 Migration 映射补齐。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prov: Vec<crate::domain::Provenance>,
     /// 去重扫描的 embedding 缓存（派生数据不落库；c 变更处必须清空）。
     /// 高干扰评测实测：无缓存时每条新事实对全部存量重算 embed+判别词，
     /// 写入随条目数超线性变慢（1万条10.4秒量级且持续恶化）。
@@ -398,6 +402,7 @@ impl Clone for Entry {
             tokens: self.tokens,
             title: self.title.clone(),
             owner: self.owner.clone(),
+            prov: self.prov.clone(),
             vec_cache: Vec::new(),
             disc_cache: None,
             key_cache: None,
@@ -466,6 +471,7 @@ impl Entry {
             tokens: None,
             title: make_title_card(category, content),
             owner: crate::owner::infer_owner(category, content).0,
+            prov: Vec::new(),
             vec_cache: Vec::new(),
             disc_cache: None,
             key_cache: None,
@@ -515,6 +521,7 @@ impl Entry {
             tokens: None,
             title: String::new(),
             owner: String::new(),
+            prov: Vec::new(),
             vec_cache: Vec::new(),
             disc_cache: None,
             key_cache: None,
@@ -5663,6 +5670,15 @@ impl Memory {
         let vec_q = self.embed(query);
         self.with_session(friend_id, |session, sid| {
             let (hits, layer) = retrieve_text(session, sid, query, &vec_q);
+            // P0：直出检索同样过 owner 硬过滤（memory/raw/summary 全 kind）
+            let hits = hits
+                .into_iter()
+                .filter(|h| {
+                    crate::owner::free_text_allowed_for_query(&h.content, query)
+                        && (h.kind != "memory"
+                            || crate::owner::content_allowed_for_query("", &h.content, query))
+                })
+                .collect();
             (hits, layer.unwrap_or_else(|| "none".to_string()))
         })
     }
@@ -5748,10 +5764,16 @@ impl Memory {
                 {
                     continue; // 删除墓碑：派生路径不复活
                 }
-                if hit.kind == "memory"
-                    && !crate::owner::content_allowed_for_query("", &hit.content, query)
-                {
-                    continue; // PR-002 owner 硬过滤：第三方/unknown 不注入
+                // P0 统一 owner 硬过滤：memory/raw/summary 命中全部过，
+                // 第三方事实不得经 raw 原文或摘要绕过结构化过滤。
+                let owner_ok = if hit.kind == "memory" {
+                    crate::owner::content_allowed_for_query("", &hit.content, query)
+                        && crate::owner::free_text_allowed_for_query(&hit.content, query)
+                } else {
+                    crate::owner::free_text_allowed_for_query(&hit.content, query)
+                };
+                if !owner_ok {
+                    continue;
                 }
                 let is_anchor = anchor_contents.contains(&hit.content);
                 if is_anchor && hit.content.chars().count() <= TITLE_CARD_CHAR_CAP {
@@ -5838,6 +5860,9 @@ impl Memory {
                 .filter(|entry| {
                     entry.tau != TAU_CORE
                         && !entry.is_superseded()
+                        // P0：摘要独立注入路径同样过 owner 硬过滤
+                        && crate::owner::entry_allowed_for_query(entry, query)
+                        && crate::owner::free_text_allowed_for_query(&entry.c, query)
                         && !session.deleted.iter().any(|d| {
                             d.chars().count() >= 2 && entry.c.contains(d.as_str())
                         })
@@ -5923,10 +5948,20 @@ impl Memory {
             .into_iter()
             .next()
             .unwrap_or_default();
+            // P0 最终注入门：锚点/相关/摘要全部再过一道统一 owner
+            // 硬过滤，任何派生路径（标题卡/raw/摘要）不得绕过。
+            // recent_messages 是逐字对话历史而非记忆注入，宿主自控，
+            // 不在此过滤（见 docs/ARCHITECTURE.md 删除与注入语义）。
+            let gate = |lines: Vec<String>| -> Vec<String> {
+                lines
+                    .into_iter()
+                    .filter(|l| crate::owner::free_text_allowed_for_query(l, query))
+                    .collect()
+            };
             MemoryContext {
-                core_anchors: anchors,
-                relevant_memories: relevant,
-                summaries,
+                core_anchors: gate(anchors),
+                relevant_memories: gate(relevant),
+                summaries: gate(summaries),
                 recent_messages: recent,
             }
         })
