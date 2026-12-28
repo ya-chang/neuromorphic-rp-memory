@@ -10,24 +10,43 @@
 //! [`memory::MemoryStore`]，默认内存实现与 JSON 文件实现（[`store_json`]）。
 
 pub mod api;
+pub mod domain;
+pub mod extraction;
+pub mod extraction_llm;
 pub mod memory;
+pub mod owner;
 pub mod store_json;
 
 pub use api::{
-    EntryView, InspectReport, RecallLine, RecallReport, RecordReport, SourceView, Xuji,
+    EntryView, ForgetScope, InspectReport, RecallLine, RecallReport, RecordReport, SourceView,
+    Xuji,
 };
 pub use memory::{Entry, InMemoryStore, Memory, MemoryStore, RawMessage, SessionMemory};
 pub use store_json::JsonFileMemoryStore;
 
 use serde::{Deserialize, Serialize};
 
-/// 一轮注入上下文的四段（记忆三层预算只算 core_anchors +
+/// 一轮上下文的四段（记忆三层预算只算 core_anchors +
 /// relevant_memories；summaries 独立预算，recent_messages 不占记忆预算）。
+///
+/// # 安全边界（宿主必读）
+/// `core_anchors` / `relevant_memories` / `summaries` 是经 owner
+/// 硬过滤的记忆注入内容，可拼进 prompt。`recent_messages` 不是：
+/// 它是**未经 owner 过滤的逐字原始对话历史**（含第三方事实原文），
+/// 仅供宿主自行决定是否作为对话历史使用。宿主不得把整个
+/// `MemoryContext` 不加区分地当作"已安全过滤的记忆"直拼进 prompt，
+/// 否则第三方事实会经 recent_messages 绕过 owner 硬过滤。
+/// 六动词 `recall()` 不暴露 recent_messages，只返回过滤后的注入。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MemoryContext {
+    /// 核心锚点标题卡（经 owner 硬过滤）。
     #[serde(default)]
     pub core_anchors: Vec<String>,
+    /// 相关记忆（经 owner 硬过滤）。
     pub relevant_memories: Vec<String>,
+    /// 摘要（经 owner 硬过滤）。
     pub summaries: Vec<String>,
+    /// ⚠️ 未经 owner 过滤的逐字原始对话历史，含第三方事实原文。
+    /// 不是安全过滤后的记忆注入；宿主自控，勿直拼当记忆用。
     pub recent_messages: Vec<String>,
 }

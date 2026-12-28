@@ -179,7 +179,13 @@ fn load_inner(dir: &Path) -> Result<SessionMemory, ()> {
         if name.contains("persona") {
             if let Some(p) = value.get("persona").and_then(|x| x.as_str()) {
                 sess.persona = p.to_string();
-            } else if let Some(p) = value.as_str() {
+            }
+            if let Some(d) = value.get("deleted") {
+                if let Ok(v) = serde_json::from_value::<Vec<String>>(d.clone()) {
+                    sess.deleted = v;
+                }
+            }
+            if let Some(p) = value.as_str() {
                 sess.persona = p.to_string();
             }
             continue;
@@ -252,7 +258,7 @@ impl MemoryStore for JsonFileMemoryStore {
         };
         let compressed = json!({ "sum": sess.sum, "mem": sess.mem });
         let writes = [
-            (dir.join("persona.json"), json!({ "persona": sess.persona }).to_string()),
+            (dir.join("persona.json"), json!({ "persona": sess.persona, "deleted": sess.deleted }).to_string()),
             (
                 dir.join("text").join("raw.json"),
                 serde_json::to_string(&sess.raw).unwrap_or_else(|_| "[]".into()),
