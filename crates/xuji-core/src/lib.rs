@@ -11,6 +11,7 @@
 
 pub mod api;
 pub mod domain;
+pub mod headroom;
 pub mod extraction;
 pub mod extraction_llm;
 pub mod memory;
@@ -18,8 +19,12 @@ pub mod owner;
 pub mod store_json;
 
 pub use api::{
-    EntryView, ForgetScope, InspectReport, RecallLine, RecallReport, RecordReport, SourceView,
-    Xuji,
+    EntryView, ForgetScope, InspectReport, OriginalView, RecallLine, RecallReport, RecordReport,
+    SourceView, Xuji,
+};
+pub use headroom::{
+    crush_entries, metering_report, mine_failure_rules, CrushReport, FailureCase, MeterSample,
+    MeteringReport, RecallMode, RuleCandidate,
 };
 pub use memory::{Entry, InMemoryStore, Memory, MemoryStore, RawMessage, SessionMemory};
 pub use store_json::JsonFileMemoryStore;

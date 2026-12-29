@@ -1,5 +1,18 @@
 # 更新日志
 
+## 未发布（xuji-2.0，2026-12-29）
+
+- Canary 隔离评测入仓（`tests/canary_isolation.rs` + 报告
+  `eval/REPORT-2026-12-29-canary.md`）：12 主体唯一标记全矩阵
+  792 次缺席检查泄漏 0；export/import 落点与包内 subject 伪造、
+  跨主体 forget、FactOnly/EraseSource 删除面、JSON 重启易混 id。
+- 修复 JSON 落盘目录名撞名：默认存储主体目录名改单射编码
+  （`[a-z0-9_-]` 原样，其余 `~u<hex>`，含 Windows 保留名），
+  此前 `lin`/`Lin` 在大小写不敏感文件系统撞目录串主体、尾随
+  空格/点在 Windows 同样撞。旧原样目录回退读、保存迁移；
+  桌面 `with_memory_root` + safe_id 口径不受影响。
+- cargo test --workspace 114/114。
+
 ## v0.3.2（2026-12-27）
 
 - 写入性能优化（语义不变）：mem 派生索引（冲突键/内容 hash +

@@ -117,6 +117,21 @@ fn one_f64() -> f64 {
     1.0
 }
 
+/// CCR 原文回取结果：注入的标题卡是压缩版，这里给条目全文 +
+/// 来源原文。raw 已轮转清理时 sources.text 为空并置 raw_available=false，
+/// 不捏造原文。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OriginalView {
+    pub entry_id: String,
+    pub content: String,
+    pub title: String,
+    pub state: String,
+    pub owner: String,
+    pub sources: Vec<SourceView>,
+    pub raw_available: bool,
+    pub provenance: Vec<crate::domain::Provenance>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InspectReport {
     pub subject: String,
@@ -298,6 +313,100 @@ impl Xuji {
             budget: crate::memory::clamp_token_budget(budget),
             summaries: ctx.summaries,
         }
+    }
+
+    /// 双模式 recall（headroom CacheAligner）：
+    /// - Cache：只注核心锚点标题卡，(类别,内容) 确定性排序，
+    ///   无 query 易变段/摘要；同记忆状态任意 query 字节一致。
+    /// - Token：既有 recall() 口径不变。
+    /// 返回 (报告, 前缀哈希 hex)；cache 模式哈希跨 query 应恒等，
+    /// 宿主可据此验 KV-cache 前缀未被易变段污染。
+    pub fn recall_with_mode(
+        &self,
+        subject: &str,
+        query: &str,
+        budget: Option<usize>,
+        mode: crate::headroom::RecallMode,
+    ) -> (RecallReport, String) {
+        match mode {
+            crate::headroom::RecallMode::Token => {
+                let r = self.recall(subject, query, budget);
+                let h = format!("{:016x}", crate::headroom::fnv1a64(&r.injection));
+                (r, h)
+            }
+            crate::headroom::RecallMode::Cache => {
+                let budget = crate::memory::clamp_token_budget(budget.unwrap_or(TOKEN_BUDGET));
+                let report = self.inspect(subject);
+                let mut anchors: Vec<&EntryView> = report
+                    .entries
+                    .iter()
+                    .filter(|e| e.layer == "CoreAnchor" && e.state == "active")
+                    .collect();
+                anchors.sort_by(|a, b| {
+                    (a.category.as_str(), a.content.as_str())
+                        .cmp(&(b.category.as_str(), b.content.as_str()))
+                });
+                let mut lines = Vec::new();
+                let mut used = 0usize;
+                for e in anchors {
+                    let t = est_tokens(&e.title);
+                    if used + t > budget {
+                        continue;
+                    }
+                    used += t;
+                    lines.push(RecallLine {
+                        text: e.title.clone(),
+                        est_tokens: t,
+                        kind: "anchor".into(),
+                    });
+                }
+                let injection = lines
+                    .iter()
+                    .map(|l| l.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let h = format!("{:016x}", crate::headroom::fnv1a64(&injection));
+                (
+                    RecallReport {
+                        subject: subject.to_string(),
+                        injection,
+                        lines,
+                        est_tokens: used,
+                        budget,
+                        summaries: Vec::new(),
+                    },
+                    h,
+                )
+            }
+        }
+    }
+
+    /// CCR 原文回取：按 entry_id（inspect/recall 溯源给的 id）取
+    /// 条目全文与来源原文。只作用于该主体，跨主体 id 查不到
+    /// （隔离不因回取开洞）。
+    pub fn retrieve_original(&self, subject: &str, entry_id_str: &str) -> Option<OriginalView> {
+        let report = self.inspect(subject);
+        report
+            .entries
+            .into_iter()
+            .find(|e| e.id == entry_id_str)
+            .map(|e| OriginalView {
+                raw_available: e.sources.iter().any(|s| !s.text.is_empty()),
+                entry_id: e.id,
+                content: e.content,
+                title: e.title,
+                state: e.state,
+                owner: e.owner,
+                sources: e.sources,
+                provenance: e.provenance,
+            })
+    }
+
+    /// SmartCrusher 冲突保留（对该主体全部条目）：同槽保当前/
+    /// 异常/历史，折叠低方差重复。只给决策账，不删条目——
+    /// 被折叠条目原文仍可 retrieve_original 回取。
+    pub fn crush_subject(&self, subject: &str, max_lines: usize) -> crate::headroom::CrushReport {
+        crate::headroom::crush_entries(&self.inspect(subject).entries, max_lines)
     }
 
     /// 手动钉一条记忆。layer: core/active/ephemeral（或中文名）。

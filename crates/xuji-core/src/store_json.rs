@@ -35,17 +35,47 @@ use crate::memory::{rebuild_index, Entry, MemoryStore, RawMessage, SessionMemory
 pub struct JsonFileMemoryStore {
     memory_root: PathBuf,
     encode_id: fn(&str) -> String,
+    /// new() 口径：编码目录不存在时回退读旧版原样目录（迁移兼容）。
+    /// 桌面 with_memory_root 口径目录名本就是 safe_id 编码，不回退。
+    legacy_fallback: bool,
 }
 
-fn identity_id(id: &str) -> String {
-    id.to_string()
+/// 默认目录名编码（单射）：`[a-z0-9_-]` 原样，其余字符（含大写、
+/// 中文、空格、点、`~` 本身）编为 `~u<hex>`。原样 id 当目录名在
+/// 大小写不敏感文件系统（Windows/macOS 默认）上 `lin`/`Lin` 撞目录
+/// 串主体，尾随空格/点在 Windows 被剥同样撞；编码后目录名全小写
+/// ASCII 且不以空格/点结尾，跨文件系统两两不同。纯 `[a-z0-9_-]`
+/// 的 id 编码不变，旧数据目录直接沿用。
+fn encode_subject_dir(id: &str) -> String {
+    // Windows 保留设备名（大小写不敏感，带扩展名也保留）：首字符编码破之
+    let stem = id.split('.').next().unwrap_or(id).to_ascii_lowercase();
+    let reserved = matches!(
+        stem.as_str(),
+        "con" | "prn" | "aux" | "nul"
+            | "com1" | "com2" | "com3" | "com4" | "com5" | "com6" | "com7" | "com8" | "com9"
+            | "lpt1" | "lpt2" | "lpt3" | "lpt4" | "lpt5" | "lpt6" | "lpt7" | "lpt8" | "lpt9"
+    );
+    let mut out = String::with_capacity(id.len());
+    for (i, c) in id.chars().enumerate() {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_' {
+            if reserved && i == 0 {
+                out.push_str(&format!("~u{:x}", c as u32));
+            } else {
+                out.push(c);
+            }
+        } else {
+            out.push_str(&format!("~u{:x}", c as u32));
+        }
+    }
+    out
 }
 
 impl JsonFileMemoryStore {
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
             memory_root: data_dir.into().join("memory"),
-            encode_id: identity_id,
+            encode_id: encode_subject_dir,
+            legacy_fallback: true,
         }
     }
 
@@ -57,6 +87,7 @@ impl JsonFileMemoryStore {
         Self {
             memory_root: memory_root.into(),
             encode_id,
+            legacy_fallback: false,
         }
     }
 
@@ -65,8 +96,10 @@ impl JsonFileMemoryStore {
             return None;
         }
         let encoded = (self.encode_id)(friend_id);
-        // 编码产物必须是单段目录名（防注入编码器带分隔符逃逸）。
+        // 编码产物必须是单段目录名（防注入编码器带分隔符逃逸）；
+        // 长度封顶防超文件系统单段上限（255 字节）时写一半失败。
         if encoded.is_empty()
+            || encoded.len() > 200
             || encoded == "."
             || encoded == ".."
             || encoded.chars().any(|c| matches!(c, '/' | '\\' | ':') || c.is_control())
@@ -241,6 +274,22 @@ impl MemoryStore for JsonFileMemoryStore {
     fn load_session_checked(&self, friend_id: &str) -> (SessionMemory, bool) {
         let Some(dir) = self.friend_dir(friend_id) else {
             return (SessionMemory::default(), false);
+        };
+        // 迁移兼容：编码目录尚不存在、旧版原样目录存在时读旧目录；
+        // 下次保存写编码目录即完成迁移（旧目录留作陈旧副本，不再读）。
+        // 编码目录已存在（含损坏）时绝不回退，防陈旧副本复活。
+        let dir = if self.legacy_fallback
+            && !dir.exists()
+            && dir.file_name().is_some_and(|n| n != friend_id)
+        {
+            let legacy = self.memory_root.join(friend_id);
+            if legacy.is_dir() {
+                legacy
+            } else {
+                dir
+            }
+        } else {
+            dir
         };
         match load_inner(&dir) {
             Ok(mut sess) => {
@@ -433,5 +482,42 @@ mod tests {
         let (loaded, ok) = store.load_session_checked("charA1");
         assert!(ok);
         assert_eq!(loaded.mem.len(), 2);
+    }
+
+    #[test]
+    fn subject_dir_encoding_injective_and_legacy_migrates() {
+        // 编码单射：易混 id 两两不同、大小写折叠后仍不同、不以空格/点结尾
+        let ids = ["lin", "Lin", "LIN", "lin ", "lin.", "小林", "con", "con.txt", "~u4c", "L"];
+        let enc: Vec<String> = ids.iter().map(|id| encode_subject_dir(id)).collect();
+        let uniq: std::collections::HashSet<&String> = enc.iter().collect();
+        assert_eq!(uniq.len(), ids.len(), "{enc:?}");
+        let folded: std::collections::HashSet<String> =
+            enc.iter().map(|e| e.to_lowercase()).collect();
+        assert_eq!(folded.len(), ids.len(), "{enc:?}");
+        assert!(enc.iter().all(|e| !e.ends_with([' ', '.'])), "{enc:?}");
+        assert_eq!(encode_subject_dir("friend1"), "friend1", "纯小写 id 目录不变");
+
+        // 旧版原样目录（大写 id）回退读 + 保存迁移到编码目录
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy = tmp.path().join("memory/Lin/text");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(
+            legacy.join("compressed.json"),
+            r#"{"sum":[],"mem":[{"c":"标记：Q00Z7919","cat":"手动","tau":0,"imp":9,"w":1.0}]}"#,
+        )
+        .unwrap();
+        let store = JsonFileMemoryStore::new(tmp.path());
+        let (loaded, ok) = store.load_session_checked("Lin");
+        assert!(ok && loaded.mem.len() == 1, "旧目录应回退读到");
+        store.save_session("Lin", &loaded);
+        assert!(
+            tmp.path().join("memory/~u4cin/text/compressed.json").exists(),
+            "保存应迁移到编码目录"
+        );
+        let (loaded2, ok2) = store.load_session_checked("Lin");
+        assert!(ok2 && loaded2.mem.len() == 1);
+        // lin 与 Lin 是两个主体：lin 读不到 Lin 的标记
+        let (other, ok3) = store.load_session_checked("lin");
+        assert!(ok3 && other.mem.is_empty());
     }
 }
