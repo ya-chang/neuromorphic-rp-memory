@@ -38,17 +38,28 @@ export interface RecallLine {
   text: string;
   /** 本地估算 Token（预算裁剪口径，非 API 真实 usage） */
   est_tokens: number;
-  kind: "anchor" | "relevant" | string;
+  kind: "anchor" | "relevant" | "notice" | string;
 }
 
 export interface RecallReport {
   subject: string;
-  /** 可直接拼进 system prompt 的注入文本 */
+  /** 可直接拼进 system prompt 的注入文本；no_match 时首行是未找到声明 */
   injection: string;
   lines: RecallLine[];
   est_tokens: number;
   budget: number;
   summaries: string[];
+  /**
+   * 查询与注入的明确相关性：matched 有明确同话题内容；
+   * no_match 记忆类问题但无明确相关内容（常驻背景不构成答案，
+   * notice 非空）；unknown 指代含糊无法判定；
+   * not_applicable 非记忆类输入。lines 长度永远不是命中证据。
+   */
+  match_status: "matched" | "no_match" | "unknown" | "not_applicable" | string;
+  /** 被判定明确相关的注入行+摘要条数（非注入总条数） */
+  matched_lines: number;
+  /** no_match 时的未找到声明，其余为 null */
+  notice: string | null;
 }
 
 export interface SourceView {

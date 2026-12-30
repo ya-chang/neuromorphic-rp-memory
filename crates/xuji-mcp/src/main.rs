@@ -13,7 +13,7 @@ fn tools() -> Value {
     json!([
         {"name":"xuji_record","description":"记录一轮对话文本，本地零 Token 抽取事实入库",
          "inputSchema":{"type":"object","properties":{"subject":subj,"role":{"type":"string","description":"user/assistant"},"text":{"type":"string"}},"required":["subject","role","text"]}},
-        {"name":"xuji_recall","description":"按预算（默认600 Token）装配注入文本并返回溯源账",
+        {"name":"xuji_recall","description":"按预算（默认600 Token）装配注入文本并返回溯源账；match_status 明示命中/未找到（no_match 时 injection 首行声明未找到，常驻背景不构成答案，不要据注入条数推断）",
          "inputSchema":{"type":"object","properties":{"subject":subj,"query":{"type":"string"},"budget":{"type":"integer","description":"200-2000，默认600"}},"required":["subject","query"]}},
         {"name":"xuji_remember","description":"手动钉一条记忆（layer: core/active/ephemeral）",
          "inputSchema":{"type":"object","properties":{"subject":subj,"text":{"type":"string"},"layer":{"type":"string"}},"required":["subject","text"]}},

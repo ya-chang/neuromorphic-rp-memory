@@ -27,7 +27,7 @@ cargo run --release -p xuji-http -- --port 8787 --data-dir ./data
 | `GET /` 或 `GET /inspector` | — | 管理台单文件页（HTML，嵌入二进制；数据经下方 API 读取，同令牌鉴权） |
 | `GET /healthz` | — | `{ok, service, version}` |
 | `POST /v1/record` | `{subject, role, text}` | `{subject, extracted, total_entries, raw_messages}` |
-| `POST /v1/recall` | `{subject, query, budget?}` | `{subject, injection, lines[], est_tokens, budget, summaries[]}` |
+| `POST /v1/recall` | `{subject, query, budget?}` | `{subject, injection, lines[], est_tokens, budget, summaries[], match_status, matched_lines, notice}` |
 | `POST /v1/remember` | `{subject, text, layer?}` | `{subject, entry_id}` |
 | `POST /v1/forget` | `{subject, entry_id}` | `{subject, forgotten}`（事实遗忘 FactOnly：raw 原文保留；原始擦除走 Rust API `forget_with_scope(EraseSource)`） |
 | `GET /v1/inspect?subject=` | 查询参数 | `{subject, entries[], summaries, raw_messages}` |
@@ -52,7 +52,13 @@ cargo run --release -p xuji-http -- --port 8787 --data-dir ./data
   向后兼容新增，旧客户端忽略即可。
 - `import` 覆盖目标主体现有记忆；落点以 `subject` 参数为准，包内 subject 不决定落点。
 - `recall` 的 `injection`/`summaries` 均经 owner 硬过滤（第三方事实默认
-  不注入）；本 API 不返回原始对话历史。Rust 引擎 `MemoryContext` 的
+  不注入）；本 API 不返回原始对话历史。
+- `match_status` 是诚实边界：`matched` 注入中有与问题明确同话题的
+  内容；`no_match` 记忆类问题但无明确相关内容——常驻锚点/标题卡是
+  背景层、不构成答案，`injection` 首行带未找到声明、`notice` 同文，
+  宿主/模型应明说没找到而非据背景推断；`unknown` 指代含糊无法判定；
+  `not_applicable` 非记忆类输入。`matched_lines` 是明确相关条数，
+  `lines` 总条数永远不是命中证据。Rust 引擎 `MemoryContext` 的
   `recent_messages` 是未经 owner 过滤的逐字原始历史，宿主勿当安全记忆直拼。
 
 ## 错误

@@ -2,6 +2,16 @@
 
 ## 未发布（xuji-2.0，2026-12-29）
 
+- 召回诚实边界：`RecallReport` 新增 `match_status`
+  （matched/no_match/unknown/not_applicable）、`matched_lines`、
+  `notice`。此前无答案查询与有答案查询返回逐字相同的常驻注入
+  （探针实测三类查询同为 10 行 102 token），返回条数冒充命中；
+  现记忆类问题无明确同话题内容时注入首行明示未找到、背景不
+  构成答案（预算内裁尾），近失（问妈妈工作只有用户工作、问
+  水果喜好只有颜色喜好、问 AI 喜好只有用户喜好）判 no_match，
+  寒暄/通用问题 not_applicable，指代含糊 unknown。Cache 模式
+  前缀不做查询声明。TS SDK/MCP/HTTP 同步新字段，旧 JSON 可读。
+
 - Canary 隔离评测入仓（`tests/canary_isolation.rs` + 报告
   `eval/REPORT-2026-12-29-canary.md`）：12 主体唯一标记全矩阵
   792 次缺席检查泄漏 0；export/import 落点与包内 subject 伪造、

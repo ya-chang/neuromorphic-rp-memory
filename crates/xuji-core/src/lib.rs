@@ -20,7 +20,7 @@ pub mod store_json;
 
 pub use api::{
     EntryView, ForgetScope, InspectReport, OriginalView, RecallLine, RecallReport, RecordReport,
-    SourceView, Xuji,
+    SourceView, Xuji, NO_MATCH_NOTICE,
 };
 pub use headroom::{
     crush_entries, metering_report, mine_failure_rules, CrushReport, FailureCase, MeterSample,

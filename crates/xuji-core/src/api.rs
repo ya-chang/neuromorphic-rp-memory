@@ -38,15 +38,45 @@ pub struct RecallLine {
     pub kind: String,
 }
 
+fn default_match_status() -> String {
+    "unknown".into()
+}
+
+/// 无明确命中时注入首行的诚实边界声明。常驻锚点/标题卡是人格
+/// 背景层，每轮都注入，与「查到了答案」是两回事：无答案查询
+/// 此前与有答案查询返回逐字相同的注入，宿主/模型无从区分，
+/// 返回条数冒充了命中。声明明说未找到、背景不构成答案。
+pub const NO_MATCH_NOTICE: &str = "[记忆检索] 未找到与该问题明确相关的内容。以下条目是常驻背景，不构成对该问题的答案；若其中无明确答案，应明说没找到，不要推断。";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecallReport {
     pub subject: String,
-    /// 可直接拼进 system prompt 的注入文本。
+    /// 可直接拼进 system prompt 的注入文本。`match_status` 为
+    /// `no_match` 时首行是未找到声明（见 [`NO_MATCH_NOTICE`]）。
     pub injection: String,
     pub lines: Vec<RecallLine>,
     pub est_tokens: usize,
     pub budget: usize,
     pub summaries: Vec<String>,
+    /// 查询与注入的明确相关性判定（确定性规则，非语义保证）：
+    /// - `matched`：至少一条注入行/摘要与问题明确同话题；
+    /// - `no_match`：记忆类问题，但注入中无明确相关内容，
+    ///   常驻背景不构成答案，`notice` 非空且已注入首行；
+    /// - `unknown`：指代含糊（如「还记得吗」「那个呢」），
+    ///   无法判定，不冒充命中也不冒充没找到；
+    /// - `not_applicable`：非记忆类输入（寒暄/通用问题），
+    ///   或 Cache 模式常驻前缀（不做查询声明）。
+    /// 判定宁可漏判为 unknown/no_match 软声明，不把无关条目
+    /// 说成命中；`lines.len()` 是注入条数，永远不是命中证据。
+    #[serde(default = "default_match_status")]
+    pub match_status: String,
+    /// 被判定与问题明确相关的注入行+摘要条数（不是注入总条数，
+    /// 也不是答案正确性的证明）。
+    #[serde(default)]
+    pub matched_lines: usize,
+    /// `no_match` 时的未找到声明文本，其余状态为 None。
+    #[serde(default)]
+    pub notice: Option<String>,
 }
 
 /// 条目来源原文（溯源）：来源消息 id + 角色 + 原文。
@@ -155,6 +185,170 @@ fn parse_layer(layer: &str) -> u8 {
         "core" | "anchor" | "coreanchor" | "核心" | "锚点" | "核心锚点" => TAU_CORE,
         "ephemeral" | "temporary" | "临时" | "临时状态" => TAU_EPHEMERAL,
         _ => TAU_ACTIVE,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 诚实边界判定（Latent 四层思路落絮记）：人格/锚点是常驻层，
+// 检索命中是另一回事。判定只回答「注入里有没有与问题明确同
+// 话题的内容」，确定性规则、宁可 unknown 不冒充。
+// ---------------------------------------------------------------------------
+
+/// 查询槽位词 → 注入行中的同槽标记。槽位命中还须无未覆盖的
+/// 具体话题（如「喜欢什么水果」只有颜色喜好不算命中）。
+const SLOT_MARKERS: &[(&[&str], &[&str])] = &[
+    (&["名字", "姓名", "叫什么"], &["设定", "叫"]),
+    (&["生日", "出生"], &["生日", "出生"]),
+    (&["年龄", "几岁"], &["年龄", "生日", "岁"]),
+    (
+        &["地址", "住址", "老家", "家乡", "住在", "住哪"],
+        &["现状", "地点", "住在"],
+    ),
+    (
+        &["工作", "职业", "做什么", "干什么"],
+        &["工作", "职业", "做"],
+    ),
+    (
+        &["喜欢", "喜好", "爱吃", "爱喝", "讨厌", "忌口", "过敏"],
+        &["喜好", "喜欢", "不喜欢", "忌口", "过敏"],
+    ),
+    (&["约定", "约好", "计划"], &["约定", "计划"]),
+    (&["电话", "手机", "联系方式"], &["电话", "手机", "联系"]),
+    (&["邮箱", "邮件"], &["邮箱", "邮件"]),
+    (
+        &["学校", "大学", "专业"],
+        &["学校", "大学", "专业", "教育", "读书"],
+    ),
+    (&["宠物"], &["宠物"]),
+    (&["血型"], &["血型"]),
+];
+
+/// 泛槽位话题：单独共享不算明确命中（须无其他未覆盖具体话题）。
+const GENERIC_TOPICS: &[&str] = &["喜欢", "讨厌", "工作", "学习", "生活", "东西", "事情"];
+
+fn topic_bigrams(query: &str) -> Vec<String> {
+    const STOP: &str = "的了吗呢吧啊我你他她它我们你们么哪是还就也都很时什";
+    const EXCLUDE: &[&str] = &[
+        "什么", "哪里", "多少", "怎么", "为什", "时候", "记得", "说过", "以前", "原来", "曾经",
+        "之前", "上次", "当时", "从前", "知道", "告诉", "回答", "问题", "请问", "一下", "现在",
+        "今天", "明天", "昨天", "那个", "这个", "真的", "帮忙", "还记", "后来", "然后", "继续",
+        "平时", "通常", "一般", "经常", "总是", "偶尔", "比较", "特别", "非常",
+    ];
+    let chars: Vec<char> = query.chars().collect();
+    let mut out: Vec<String> = Vec::new();
+    for w in chars.windows(2) {
+        if !w.iter().all(|c| ('\u{4e00}'..='\u{9fff}').contains(c)) {
+            continue;
+        }
+        let bg: String = w.iter().collect();
+        if bg.chars().any(|c| STOP.contains(c)) || EXCLUDE.contains(&bg.as_str()) {
+            continue;
+        }
+        if !out.contains(&bg) {
+            out.push(bg);
+        }
+    }
+    out
+}
+
+/// 查询明确指向的第三方称谓（「我妈妈…」「妹妹的…」），
+/// 陪同提及（「和朋友约定」）不算指向。
+fn queried_relations(query: &str) -> Vec<&'static str> {
+    crate::owner::RELATION_NOUNS
+        .iter()
+        .copied()
+        .filter(|noun| *noun != "公司" && *noun != "听说")
+        .filter(|noun| {
+            query.contains(&format!("我{noun}"))
+                || query.contains(&format!("我的{noun}"))
+                || query.contains(&format!("{noun}的"))
+                || ["喜欢", "工作", "生日", "叫", "住", "是", "过敏", "讨厌"]
+                    .iter()
+                    .any(|p| query.contains(&format!("{noun}{p}")))
+        })
+        .collect()
+}
+
+fn line_matches(query: &str, topics: &[String], line: &str) -> bool {
+    // 方向门：问 AI 自己的事，用户事实不算命中，反之亦然。
+    let ai_line = line.contains("AI·") || line.contains("AI自述");
+    let asks_ai = query.contains('你') && !query.contains('我');
+    let asks_user = query.contains('我') && !query.contains('你');
+    if (asks_ai && !ai_line) || (asks_user && ai_line) {
+        return false;
+    }
+    // 归属门：问妈妈的工作，用户的「工作：…」不算命中。
+    for noun in queried_relations(query) {
+        if !line.contains(noun) {
+            return false;
+        }
+    }
+    let shared: Vec<&String> = topics
+        .iter()
+        .filter(|t| line.contains(t.as_str()))
+        .collect();
+    let uncovered: Vec<&String> = topics
+        .iter()
+        .filter(|t| !line.contains(t.as_str()))
+        .collect();
+    // 槽位门：问题问了某槽位，行里须有同槽标记
+    //（「妈妈喜欢什么」对「关系：妈妈叫王芳」不算命中）。
+    let mut slot_covered: Vec<&str> = Vec::new();
+    for (words, markers) in SLOT_MARKERS {
+        if let Some(w) = words.iter().find(|w| query.contains(**w)) {
+            if !markers.iter().any(|m| line.contains(m)) {
+                return false;
+            }
+            slot_covered.push(w);
+        }
+    }
+    // 具体话题直接共享 = 明确命中。
+    if shared.iter().any(|t| !GENERIC_TOPICS.contains(&t.as_str())) {
+        return true;
+    }
+    // 仅泛话题共享或仅槽位同槽：其余话题必须全被覆盖，
+    // 否则是近失（如喜欢颜色 ≠ 喜欢水果）。
+    let extra = uncovered.iter().any(|t| {
+        !slot_covered.iter().any(|w| {
+            t.as_str() == *w
+                || t.contains(w)
+                || w.contains(t.as_str())
+                || t.chars().any(|c| w.contains(c))
+        })
+    });
+    !extra && (!shared.is_empty() || !slot_covered.is_empty())
+}
+
+/// 返回 (match_status, matched_lines)。
+fn assess_match(query: &str, lines: &[RecallLine], summaries: &[String]) -> (String, usize) {
+    let topics = topic_bigrams(query);
+    let slot_cue = SLOT_MARKERS
+        .iter()
+        .any(|(words, _)| words.iter().any(|w| query.contains(w)));
+    let memory_cue = query.contains('我')
+        || query.contains("记得")
+        || query.contains("说过")
+        || query.contains("约定")
+        || !queried_relations(query).is_empty()
+        || slot_cue;
+    if !memory_cue {
+        return ("not_applicable".into(), 0);
+    }
+    if topics.is_empty() {
+        return ("unknown".into(), 0);
+    }
+    let matched = lines
+        .iter()
+        .filter(|l| line_matches(query, &topics, &l.text))
+        .count()
+        + summaries
+            .iter()
+            .filter(|s| line_matches(query, &topics, s))
+            .count();
+    if matched > 0 {
+        ("matched".into(), matched)
+    } else {
+        ("no_match".into(), 0)
     }
 }
 
@@ -299,6 +493,27 @@ impl Xuji {
                 kind: "relevant".into(),
             });
         }
+        // 诚实边界：常驻锚点/标题卡每轮都注入，不等于查到了。
+        // 无明确命中时把未找到声明放注入首行（模型看得见），
+        // 预算内从尾部裁背景行给声明让位，总量仍 ≤ budget。
+        let budget = crate::memory::clamp_token_budget(budget);
+        let (match_status, matched_lines) = assess_match(query, &lines, &ctx.summaries);
+        let notice = if match_status == "no_match" {
+            lines.insert(
+                0,
+                RecallLine {
+                    est_tokens: est_tokens(NO_MATCH_NOTICE),
+                    text: NO_MATCH_NOTICE.into(),
+                    kind: "notice".into(),
+                },
+            );
+            while lines.len() > 1 && lines.iter().map(|l| l.est_tokens).sum::<usize>() > budget {
+                lines.pop();
+            }
+            Some(NO_MATCH_NOTICE.to_string())
+        } else {
+            None
+        };
         let est: usize = lines.iter().map(|l| l.est_tokens).sum();
         let injection = lines
             .iter()
@@ -310,8 +525,11 @@ impl Xuji {
             injection,
             lines,
             est_tokens: est,
-            budget: crate::memory::clamp_token_budget(budget),
+            budget,
             summaries: ctx.summaries,
+            match_status,
+            matched_lines,
+            notice,
         }
     }
 
@@ -374,6 +592,12 @@ impl Xuji {
                         est_tokens: used,
                         budget,
                         summaries: Vec::new(),
+                        // Cache 模式是常驻人格前缀，不做查询声明：
+                        // 宿主不得把前缀条数当命中；要诚实边界
+                        // 用 recall()/Token 模式的 match_status。
+                        match_status: "not_applicable".into(),
+                        matched_lines: 0,
+                        notice: None,
                     },
                     h,
                 )

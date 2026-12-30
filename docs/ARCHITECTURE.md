@@ -73,6 +73,14 @@ Provenance（event_id/文本区间/extractor/confidence）落盘到条目，
 
 原文默认保留（注入封顶、原文可溯源），条目 `sources[]` 回指来源消息。
 
+诚实边界：常驻锚点/标题卡每轮注入是人格背景层，与「查到了答案」
+是两回事。`recall` 另返回 `match_status`（matched / no_match /
+unknown / not_applicable）与 `matched_lines`：记忆类问题无明确
+同话题内容时为 `no_match`，注入首行明示未找到、背景不构成答案
+（预算内裁背景行让位），模型应明说没找到而非拿背景推断；指代
+含糊为 `unknown`，不冒充命中也不冒充没找到；注入条数永远不是
+命中证据。Cache 模式常驻前缀不做查询声明（`not_applicable`）。
+
 ## owner 硬过滤与删除语义（2.0）
 
 `subject`（记忆命名空间）与 `owner`（事实描述谁）分离。召回最终
