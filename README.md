@@ -4,7 +4,7 @@
 
 只做文本记忆。不做多模态、不做文档 RAG、不做向量数据库——长对话里记住人，是它唯一的核心场景。
 
-文档站：https://yac0v0.github.io/xuji/ ｜ 仓库：https://github.com/yac0v0/xuji
+文档站：https://yac0v0.github.io/xuji/ ｜ 动效演示：[docs/demo-memory-engine.html](docs/demo-memory-engine.html)（对话→抽取→条目/摘要→预算装配→路由回取原文→注入） ｜ 仓库：https://github.com/yac0v0/xuji
 
 ## 为什么
 

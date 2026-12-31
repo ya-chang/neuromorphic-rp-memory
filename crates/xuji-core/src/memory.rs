@@ -173,6 +173,25 @@ pub fn parse_summary_token_budget(raw: Option<&str>) -> usize {
         .unwrap_or(SUMMARY_TOKEN_BUDGET)
 }
 
+/// 摘要条数上限默认值（与絮语 settings `memory.summary_max_count`
+/// 同口径）：每轮最多注入最近 N 条摘要，与摘要 Token 上限双控。
+/// 用户可调范围 1–200、默认 50。
+pub const SUMMARY_MAX_COUNT_DEFAULT: usize = 50;
+pub const SUMMARY_MAX_COUNT_MIN: usize = 1;
+pub const SUMMARY_MAX_COUNT_MAX: usize = 200;
+
+/// 摘要条数上限钳制到用户可调范围 1–200。
+pub fn clamp_summary_max_count(value: usize) -> usize {
+    value.clamp(SUMMARY_MAX_COUNT_MIN, SUMMARY_MAX_COUNT_MAX)
+}
+
+/// 解析 settings `memory.summary_max_count` 原始值：缺失/非法回默认 50，越界钳制。
+pub fn parse_summary_max_count(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<i64>().ok())
+        .map(|n| clamp_summary_max_count(n.max(0) as usize))
+        .unwrap_or(SUMMARY_MAX_COUNT_DEFAULT)
+}
+
 /// 最近对话轮数钳制到用户可调范围 5–100。
 pub fn clamp_recent_rounds(value: usize) -> usize {
     value.clamp(RECENT_ROUNDS_MIN, RECENT_ROUNDS_MAX)
@@ -3328,9 +3347,7 @@ pub fn extract_facts(content: &str) -> Vec<ExtractedFact> {
             if ["讨厌", "不喜欢", "恨"]
                 .iter()
                 .any(|w| content[..pos].contains(w))
-                && ["喜欢", "爱"]
-                    .iter()
-                    .any(|w| content[pos..].contains(w)) =>
+                && ["喜欢", "爱"].iter().any(|w| content[pos..].contains(w)) =>
         {
             reversed = content[pos + "才怪".len()..]
                 .trim_start_matches([' ', '，', '。', '…'])
@@ -5891,6 +5908,28 @@ impl Memory {
         token_budget: usize,
         summary_token_budget: usize,
     ) -> MemoryContext {
+        self.context_with_budgets_and_count_for(
+            friend_id,
+            query,
+            token_budget,
+            summary_token_budget,
+            SUMMARY_MAX_COUNT_DEFAULT,
+        )
+    }
+
+    /// 同 [`Self::context_with_budgets_for`]，另带摘要条数上限
+    /// （settings `memory.summary_max_count`，钳制 1–200）：摘要先按
+    /// 最近 N 条截断，再与摘要 Token 上限双控注入。此前该上限只在
+    /// 絮语壳层截断 context.summaries，核内无此口径，现同步进核，
+    /// 宿主直接传值即可、不再各自截断。
+    pub fn context_with_budgets_and_count_for(
+        &self,
+        friend_id: &str,
+        query: &str,
+        token_budget: usize,
+        summary_token_budget: usize,
+        summary_max_count: usize,
+    ) -> MemoryContext {
         let id = friend_id.to_string();
         let recall = should_recall(query);
         let vec_q = self.embed(query);
@@ -6156,7 +6195,7 @@ impl Memory {
                 }
             }
 
-            let mut ranked: Vec<(f64, String)> = session
+            let mut ranked: Vec<(f64, i64, String)> = session
                 .sum
                 .iter()
                 .filter(|entry| {
@@ -6173,14 +6212,22 @@ impl Memory {
                 .map(|entry| {
                     (
                         entry.imp as f64 + entry.k as f64 * 0.05,
+                        entry.to.max(entry.ts),
                         truncate_smart(&entry.c, SUMMARY_CHAR_CAP),
                     )
                 })
                 .collect();
+            // 摘要条数上限：先留最近 N 条（与絮语壳层旧截断同语义），
+            // 再按重要度排序注入；Token 上限在下方 fit_groups 再控一层。
+            let cap = clamp_summary_max_count(summary_max_count);
+            if ranked.len() > cap {
+                ranked.sort_by(|a, b| b.1.cmp(&a.1));
+                ranked.truncate(cap);
+            }
             ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
             let summaries: Vec<String> = ranked
                 .into_iter()
-                .map(|(_, text)| text)
+                .map(|(_, _, text)| text)
                 .filter(|s| seen_text.insert(s.clone()))
                 .collect();
 

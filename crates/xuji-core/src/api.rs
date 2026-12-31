@@ -106,6 +106,74 @@ pub struct RecallReport {
     /// 避免已命中的约定在注入里出现两次。清单项不是已确认事实。
     #[serde(default)]
     pub unresolved: Vec<UnresolvedItem>,
+    /// 标题/摘要命中路由回取的原文块（与絮语「相关原文」同口径）：
+    /// 问题与某条摘要/标题卡共享 ≥2 个关键词时，按共享词回查该主体
+    /// 历史原文（上限 6 条/约 1200 字），细节以原文为准。单独成字段、
+    /// 不并入 `injection`（不占三层预算，宿主作为易变段自行注入）；
+    /// 未命中/原文已清理为 None，不捏造。经 owner 硬过滤与删除墓碑。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recalled_originals: Option<RoutedOriginals>,
+}
+
+/// 标题/摘要命中路由回取结果：命中的标题/摘要、共享关键词与原文行。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoutedOriginals {
+    /// 命中的摘要文本或记忆标题卡。
+    pub matched: String,
+    /// summary（摘要命中）/ title（标题卡命中）。
+    pub kind: String,
+    pub keywords: Vec<String>,
+    /// 原文行（角色+原文，单条截 300 字）。
+    pub sources: Vec<SourceView>,
+    /// 可直接注入的原文块（「- 用户：…」逐行）。
+    pub text: String,
+}
+
+/// 记忆分层统计（与絮语 memory_stats 同口径）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryStats {
+    pub subject: String,
+    pub core_anchors: usize,
+    pub active: usize,
+    pub ephemeral: usize,
+    pub summaries: usize,
+    pub raw_messages: usize,
+}
+
+/// 清空记忆结果（与絮语 clear_memory_layers 同口径，保留 persona）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClearMemoryReport {
+    pub entries: usize,
+    pub summaries: usize,
+    pub raw_messages: usize,
+}
+
+/// 摘要重生成结果（与絮语 regenerate_summary 同口径，本地零 Token）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegenerateSummaryReport {
+    /// 本次新生成的摘要条数（0 = 无可摘要对话，旧摘要保留不动）。
+    pub created: usize,
+    /// 参与抽取的消息条数。
+    pub messages: usize,
+}
+
+/// recall 可调项：三层预算 / 摘要 Token 上限 / 摘要条数上限，
+/// 与絮语 settings 三键同口径（600/200/50 默认）。
+#[derive(Debug, Clone, Copy)]
+pub struct RecallOptions {
+    pub budget: Option<usize>,
+    pub summary_token_budget: usize,
+    pub summary_max_count: usize,
+}
+
+impl Default for RecallOptions {
+    fn default() -> Self {
+        Self {
+            budget: None,
+            summary_token_budget: crate::memory::SUMMARY_TOKEN_BUDGET,
+            summary_max_count: crate::memory::SUMMARY_MAX_COUNT_DEFAULT,
+        }
+    }
 }
 
 /// 条目来源原文（溯源）：来源消息 id + 角色 + 原文。
@@ -782,10 +850,33 @@ impl Xuji {
     /// 返回的 injection/summaries 均经 owner 硬过滤；本接口不暴露
     /// recent_messages（原始历史未经 owner 过滤，见 MemoryContext）。
     pub fn recall(&self, subject: &str, query: &str, budget: Option<usize>) -> RecallReport {
-        let budget = budget.unwrap_or(TOKEN_BUDGET);
-        let ctx = self
-            .mem
-            .context_with_budgets_for(subject, query, budget, 200);
+        self.recall_with_options(
+            subject,
+            query,
+            RecallOptions {
+                budget,
+                ..RecallOptions::default()
+            },
+        )
+    }
+
+    /// 带摘要 Token/条数上限的 recall（絮语 settings
+    /// `memory.summary_token_budget` / `memory.summary_max_count`
+    /// 同口径，钳制 0–1000 / 1–200）。
+    pub fn recall_with_options(
+        &self,
+        subject: &str,
+        query: &str,
+        options: RecallOptions,
+    ) -> RecallReport {
+        let budget = options.budget.unwrap_or(TOKEN_BUDGET);
+        let ctx = self.mem.context_with_budgets_and_count_for(
+            subject,
+            query,
+            budget,
+            options.summary_token_budget,
+            options.summary_max_count,
+        );
         let mut lines = Vec::new();
         for t in &ctx.core_anchors {
             lines.push(RecallLine {
@@ -878,6 +969,7 @@ impl Xuji {
             matched_lines,
             notice,
             unresolved,
+            recalled_originals: self.recall_originals_for_query(subject, query),
         }
     }
 
@@ -949,6 +1041,8 @@ impl Xuji {
                         // 清单层在报告字段呈现；注入保持常驻前缀
                         // 字节稳定，不因清单变化污染 KV-cache。
                         unresolved: collect_unresolved(self, subject),
+                        // Cache 前缀不带易变原文段（字节稳定优先）。
+                        recalled_originals: None,
                     },
                     h,
                 )
@@ -975,6 +1069,276 @@ impl Xuji {
                 sources: e.sources,
                 provenance: e.provenance,
             })
+    }
+
+    /// 标题/摘要命中路由回取原文（絮语 1.0.41 侧同名逻辑同步进核，
+    /// 此前只在絮语壳层 SQL 实现、核内无此路由，宿主各写一份）。
+    ///
+    /// 路由：问题与某条摘要文本或记忆标题卡共享关键词（CJK 二元组/
+    /// 英文词，至少 2 个命中）才触发，共享词最多者胜出，防日常寒暄
+    /// 误触发。回取：先取命中条目 src_ids 指向的来源原文，再按共享词
+    /// 回查历史原文（排除最近 30 条已在历史窗口内的），去重后上限
+    /// 6 条/约 1200 字/单条截 300 字。零 Token 本地查询，主体隔离；
+    /// 候选与原文均过 owner 硬过滤，删除墓碑命中的原文不回取。
+    /// 字面匹配边界：同义改述（如摘要写「玉佩」、问题问「那块石头」）
+    /// 共享词不足不触发，返回 None 明说未命中，不猜。
+    pub fn recall_originals_for_query(
+        &self,
+        subject: &str,
+        query: &str,
+    ) -> Option<RoutedOriginals> {
+        fn keywords(text: &str) -> Vec<String> {
+            let mut out: Vec<String> = Vec::new();
+            let chars: Vec<char> = text.chars().collect();
+            for w in chars.windows(2) {
+                if w.iter().all(|c| (*c as u32) >= 0x2e80) {
+                    let k: String = w.iter().collect();
+                    if !out.contains(&k) {
+                        out.push(k);
+                    }
+                }
+            }
+            for word in text.split(|c: char| !c.is_ascii_alphanumeric()) {
+                if word.len() >= 3 {
+                    let k = word.to_lowercase();
+                    if !out.contains(&k) {
+                        out.push(k);
+                    }
+                }
+            }
+            out
+        }
+        let qk = keywords(query);
+        if qk.len() < 2 {
+            return None;
+        }
+        self.mem.mutate_session(subject, |sess| {
+            // 候选：摘要文本 + 记忆标题卡（历史层不参与，旧值不路由）。
+            let mut best: Option<(String, String, Vec<String>, Vec<i64>)> = None;
+            let mut consider = |kind: &str, text: String, src_ids: Vec<i64>| {
+                let hit: Vec<String> = qk
+                    .iter()
+                    .filter(|k| text.contains(k.as_str()))
+                    .cloned()
+                    .collect();
+                if hit.len() >= 2 && best.as_ref().map(|b| hit.len() > b.2.len()).unwrap_or(true) {
+                    best = Some((kind.to_string(), text, hit, src_ids));
+                }
+            };
+            for e in sess.sum.iter().filter(|e| !e.is_history()) {
+                if crate::owner::entry_allowed_for_query(e, query)
+                    && crate::owner::free_text_allowed_for_query(&e.c, query)
+                {
+                    consider("summary", e.c.clone(), e.src_ids.clone());
+                }
+            }
+            for e in sess.mem.iter().filter(|e| !e.is_history()) {
+                if crate::owner::entry_allowed_for_query(e, query) {
+                    consider("title", e.title_card(), e.src_ids.clone());
+                }
+            }
+            let (kind, matched, mut hit, src_ids) = best?;
+            hit.truncate(4);
+            let recent_ids: std::collections::HashSet<i64> =
+                sess.raw.iter().rev().take(30).map(|m| m.id).collect();
+            let tombstoned = |text: &str| {
+                sess.deleted
+                    .iter()
+                    .any(|d| d.chars().count() >= 2 && text.contains(d.as_str()))
+            };
+            let mut sources: Vec<SourceView> = Vec::new();
+            let mut total = 0usize;
+            let push_raw = |sources: &mut Vec<SourceView>,
+                            total: &mut usize,
+                            id: i64,
+                            role: &str,
+                            content: &str| {
+                if sources.len() >= 6 || sources.iter().any(|x| x.id == id) {
+                    return;
+                }
+                if tombstoned(content) || !crate::owner::free_text_allowed_for_query(content, query)
+                {
+                    return;
+                }
+                let text: String = content.chars().take(300).collect();
+                *total += text.chars().count();
+                if *total > 1200 {
+                    return;
+                }
+                sources.push(SourceView {
+                    id,
+                    role: role.to_string(),
+                    text: text.trim().to_string(),
+                });
+            };
+            // 先来源原文（命中条目的确切出处），再共享词回查历史。
+            for id in &src_ids {
+                if let Some(m) = sess.raw.iter().find(|m| m.id == *id) {
+                    let (id, role, content) = (m.id, m.r.clone(), m.c.clone());
+                    push_raw(&mut sources, &mut total, id, &role, &content);
+                }
+            }
+            for kw in &hit {
+                for m in sess
+                    .raw
+                    .iter()
+                    .filter(|m| !recent_ids.contains(&m.id) && m.c.contains(kw.as_str()))
+                {
+                    let (id, role, content) = (m.id, m.r.clone(), m.c.clone());
+                    push_raw(&mut sources, &mut total, id, &role, &content);
+                    if sources.len() >= 6 {
+                        break;
+                    }
+                }
+                if sources.len() >= 6 {
+                    break;
+                }
+            }
+            if sources.is_empty() {
+                return None;
+            }
+            let text = sources
+                .iter()
+                .map(|x| {
+                    format!(
+                        "- {}：{}",
+                        if x.role == "assistant" {
+                            "对方"
+                        } else if x.role == "user" {
+                            "用户"
+                        } else {
+                            x.role.as_str()
+                        },
+                        x.text
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            Some(RoutedOriginals {
+                matched,
+                kind,
+                keywords: hit,
+                sources,
+                text,
+            })
+        })
+    }
+
+    /// 记忆条目编辑（絮语 update_memory_entry 同口径，此前核内只有
+    /// remember/forget、编辑只能删了重钉）：任意层原地改内容，
+    /// 层/权重/来源不变，标题卡按新内容重生成。trim 后 1–2000 字；
+    /// 与同主体另一条未删条目内容完全相同则拒绝（None）。
+    /// id 为内容寻址，改后返回新 id；条目不存在返回 None。
+    pub fn update_entry(
+        &self,
+        subject: &str,
+        entry_id_str: &str,
+        new_text: &str,
+    ) -> Option<String> {
+        let text = new_text.trim();
+        if text.is_empty() || text.chars().count() > 2000 {
+            return None;
+        }
+        self.mem.mutate_session(subject, |sess| {
+            let pos = sess.mem.iter().position(|e| entry_id(e) == entry_id_str)?;
+            if sess
+                .mem
+                .iter()
+                .enumerate()
+                .any(|(i, e)| i != pos && !e.is_history() && e.c == text)
+            {
+                return None;
+            }
+            let e = &mut sess.mem[pos];
+            e.c = text.to_string();
+            e.title = crate::memory::make_title_card(&e.cat.clone(), text);
+            e.owner = crate::owner::infer_owner(&e.cat.clone(), text).0;
+            e.vec_cache.clear();
+            e.disc_cache = None;
+            e.key_cache = None;
+            let id = entry_id(e);
+            rebuild_index(sess, subject);
+            Some(id)
+        })
+    }
+
+    /// 清空核心锚点（絮语 clear_anchors 同口径：仅核心层，
+    /// 活跃/临时记忆与摘要不动）。返回清掉条数。
+    pub fn clear_anchors(&self, subject: &str) -> usize {
+        self.mem.mutate_session(subject, |sess| {
+            let before = sess.mem.len();
+            sess.mem.retain(|e| e.tau != TAU_CORE);
+            let removed = before - sess.mem.len();
+            if removed > 0 {
+                rebuild_index(sess, subject);
+            }
+            removed
+        })
+    }
+
+    /// 记忆分层统计（絮语 memory_stats 同口径）。
+    pub fn memory_stats(&self, subject: &str) -> MemoryStats {
+        self.mem.mutate_session(subject, |sess| MemoryStats {
+            subject: subject.to_string(),
+            core_anchors: sess.mem.iter().filter(|e| e.tau == TAU_CORE).count(),
+            active: sess.mem.iter().filter(|e| e.tau == TAU_ACTIVE).count(),
+            ephemeral: sess.mem.iter().filter(|e| e.tau == TAU_EPHEMERAL).count(),
+            summaries: sess.sum.len(),
+            raw_messages: sess.raw.len(),
+        })
+    }
+
+    /// 清空该主体记忆三层 + 摘要 + raw 原文（絮语 clear_memory_layers
+    /// 同口径），保留 persona 与删除墓碑（防旧事实经导入/摘要复活）。
+    pub fn clear_memory(&self, subject: &str) -> ClearMemoryReport {
+        self.mem.mutate_session(subject, |sess| {
+            let report = ClearMemoryReport {
+                entries: sess.mem.len(),
+                summaries: sess.sum.len(),
+                raw_messages: sess.raw.len(),
+            };
+            sess.mem.clear();
+            sess.sum.clear();
+            sess.raw.clear();
+            rebuild_index(sess, subject);
+            report
+        })
+    }
+
+    /// 本地抽取重生成摘要（絮语 regenerate_summary 同口径，此前核内
+    /// 只有增量 update_summaries/dream、无整批重生成入口）：取最近
+    /// 400 条原文、50 条一段用 local_summary 抽取，整批替换旧摘要；
+    /// 无可抽取内容时不清空旧摘要。零 Token、不联网。
+    pub fn regenerate_summaries(&self, subject: &str) -> RegenerateSummaryReport {
+        self.mem.mutate_session(subject, |sess| {
+            let start = sess.raw.len().saturating_sub(400);
+            let window: Vec<crate::memory::RawMessage> = sess.raw[start..].to_vec();
+            let messages = window.len();
+            let cur = current_turn(sess);
+            let mut fresh: Vec<Entry> = Vec::new();
+            for (seq, chunk) in window.chunks(50).enumerate() {
+                let lines: Vec<String> = chunk.iter().map(|m| m.c.clone()).collect();
+                let digest = crate::memory::local_summary(&lines);
+                let digest = digest.trim();
+                if digest.is_empty() {
+                    continue;
+                }
+                let from = chunk.first().map(|m| m.id).unwrap_or(0);
+                let to = chunk.last().map(|m| m.id).unwrap_or(cur);
+                let src_ids: Vec<i64> = chunk.iter().map(|m| m.id).collect();
+                fresh.push(Entry::new_summary(digest, from, to, src_ids, seq, cur));
+            }
+            if fresh.is_empty() {
+                return RegenerateSummaryReport {
+                    created: 0,
+                    messages,
+                };
+            }
+            let created = fresh.len();
+            sess.sum = fresh;
+            rebuild_index(sess, subject);
+            RegenerateSummaryReport { created, messages }
+        })
     }
 
     /// SmartCrusher 冲突保留（对该主体全部条目）：同槽保当前/

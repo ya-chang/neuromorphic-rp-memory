@@ -55,6 +55,17 @@ export interface RecallReport {
    * notice 非空）；unknown 指代含糊无法判定；
    * not_applicable 非记忆类输入。lines 长度永远不是命中证据。
    */
+  /**
+   * 标题/摘要命中路由回取的原文块（问具体细节以原文为准）；
+   * 单独字段不占注入预算，宿主作易变段注入；未命中为 null/缺失。
+   */
+  recalled_originals?: {
+    matched: string;
+    kind: "summary" | "title" | string;
+    keywords: string[];
+    sources: { id: number; role: string; text: string }[];
+    text: string;
+  } | null;
   match_status: "matched" | "partial" | "no_match" | "unknown" | "not_applicable" | string;
   /** 被判定明确相关的注入行+摘要条数（非注入总条数） */
   matched_lines: number;

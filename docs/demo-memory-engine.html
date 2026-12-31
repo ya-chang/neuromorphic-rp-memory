@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>絮记记忆引擎怎么驱动 — 动效演示</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#f7f8f9;color:#1d2733}
+.wrap{max-width:920px;margin:0 auto;padding:28px 20px 60px}h1{font-size:26px;margin:0 0 6px}.sub{color:#5a6b7a;margin:0 0 20px}
+button{background:#476b9c;color:#fff;border:0;border-radius:8px;padding:10px 18px;font-size:15px;cursor:pointer}
+button.ghost{background:#fff;color:#476b9c;border:1px solid #c9d6e2}
+.stage{background:#fff;border:1px solid #e3e8ec;border-radius:12px;padding:20px;min-height:340px}
+.flow{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 16px}.node{flex:1;min-width:100px;text-align:center;padding:10px 6px;border:1px solid #dbe4ec;border-radius:10px;color:#7a8a97;font-size:13px;transition:all .4s}
+.node.on{background:#476b9c;color:#fff;border-color:#476b9c;transform:translateY(-3px);box-shadow:0 6px 16px rgba(71,107,156,.3)}
+.node.done{background:#e8eff6;color:#476b9c}
+.bubble{max-width:75%;padding:10px 14px;border-radius:14px;margin:8px 0;animation:pop .35s}
+.me{background:#dfe9f3;margin-left:auto}.ai{background:#eef1f4}
+@keyframes pop{from{opacity:0;transform:translateY(8px)}to{opacity:1}}
+.card{border:1px solid #dbe4ec;border-left:4px solid #476b9c;border-radius:8px;padding:10px 14px;margin:8px 0;animation:pop .35s;background:#fbfcfd}
+.card b{color:#476b9c}.tag{display:inline-block;background:#e8eff6;color:#476b9c;border-radius:20px;padding:1px 10px;font-size:12px;margin-right:6px}
+.bar{height:14px;background:#edf1f4;border-radius:7px;overflow:hidden;margin:6px 0 12px}.bar i{display:block;height:100%;background:#476b9c;width:0;transition:width .8s}
+.bar.sum i{background:#7ba05b}.bar.hist i{background:#c08a3e}
+label{font-size:14px;color:#4a5a68}input[type=range]{width:220px;vertical-align:middle}
+.note{font-size:13px;color:#7a8a97}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-top:16px}
+.box{background:#fff;border:1px solid #e3e8ec;border-radius:12px;padding:16px}.box b{color:#476b9c}
+</style></head><body><div class="wrap">
+<h1>絮记记忆引擎怎么驱动</h1>
+<p class="sub">一句话进来，本地零 Token 抽取；下一轮按预算装配注入。点播放看全流程。</p>
+<p><button id="play">▶ 播放全流程</button> <button class="ghost" id="reset">重来</button></p>
+<div class="stage">
+<div class="flow" id="flow">
+<div class="node">1 对话进来</div><div class="node">2 本地抽取</div><div class="node">3 条目+摘要</div>
+<div class="node">4 预算装配</div><div class="node">5 路由回取原文</div><div class="node">6 注入回答</div>
+</div>
+<div id="scene"><p class="note">场景：第 1 轮说「麒麟玉佩三百二十块买的」，第 25 轮问「那块玉佩多少钱」——早就出了最近 15 轮，还能答吗？</p></div>
+</div>
+
+<div class="grid">
+<div class="box"><b>每轮真正发给模型的</b>
+<p>人设常驻 + 世界书触发<br>+ 记忆条目 <span id="v1">600</span> Token<br>+ 摘要 <span id="v2">200</span> Token<br>+ 最近 <span id="v3">15</span> 轮（历史封顶 8000）</p>
+<p class="note">拉满也就多 800，不爆炸。累计消耗是花掉总量，占用是当前组装量，两回事。</p></div>
+<div class="box"><b>调档（滑块精准）</b>
+<p><label>记忆条目 <input type="range" id="s1" min="200" max="2000" step="10" value="600"></label></p>
+<p><label>摘要注入 <input type="range" id="s2" min="0" max="1000" step="10" value="200"></label></p>
+<p><label>最近轮数 <input type="range" id="s3" min="5" max="100" step="1" value="15"></label></p>
+<p class="note">摘要条数上限默认 50 条（50 件事），1–200 可调。</p></div>
+<div class="box"><b>自动与手动</b>
+<p>条目：每轮自动本地抽，零 Token。<br>摘要：每满 100 条自动压一条 ≤120 字。<br>手动整理：摘要合并、过期清理、晋升锚点——不删聊天，累计数不变。</p>
+<p class="note">爆上限不崩：只带最近的，旧的不注入但还存着。</p></div>
+</div>
+<p class="note" style="margin-top:20px">诚实边界：路由是关键词字面匹配，「玉佩」问成「那块石头」命中不了；细节没被抽进条目/摘要、原文也没命中，就答不出。</p>
+</div>
+<script>
+const scene=document.getElementById('scene'),nodes=[...document.querySelectorAll('.node')];
+const steps=[
+()=>`<div class="bubble me">第1轮：这块麒麟玉佩是我三百二十块买的，别弄丢。</div><p class="note">对话原文落本地库，一条不删。</p>`,
+()=>`<div class="card"><b>本地规则抽取（零 Token，不调模型）</b><br><span class="tag">事实</span>麒麟玉佩 · 三百二十块购入</div><p class="note">去重、冲突判定也在本地；新值替代旧值，旧值保留可查不再注入。</p>`,
+()=>`<div class="card"><b>记忆条目</b>（事实：喜好/约定/价格）标题卡 ≤24 字</div><div class="card" style="border-left-color:#7ba05b"><b>摘要</b>（事件叙事）每满100条自动压一条 ≤120字，默认最多50条</div><p class="note">条目管「是什么」，摘要管「发生过什么」。</p>`,
+()=>`<p>第25轮提问时装配注入（预算硬封顶）：</p>
+<label>记忆条目 600</label><div class="bar"><i style="width:60%"></i></div>
+<label>摘要 200（约2–3条）</label><div class="bar sum"><i style="width:20%"></i></div>
+<label>最近15轮</label><div class="bar hist"><i style="width:45%"></i></div>
+<p class="note">第1轮不在最近15轮里，靠条目/摘要。</p>`,
+()=>`<div class="bubble me">第25轮：那块麒麟玉佩多少钱来着？</div>
+<div class="card"><b>关键词路由命中</b>「麒麟」「玉佩」→ 回取第1轮原文注入<br>「这块麒麟玉佩是我三百二十块买的」</div>
+<p class="note">标题只有事件、细节在原文时，靠这步答具体。字面匹配，同义改述命中不了。</p>`,
+()=>`<div class="bubble ai">三百二十块买的，你还说别弄丢。</div><p class="note">注入 = 人设 + 条目600 + 摘要200 + 最近15轮 + 回取原文。主体严格隔离，不串话。</p>`];
+let i=0,timer=null;
+function show(n){nodes.forEach((e,k)=>{e.className='node'+(k<n?' done':k===n?' on':'')});scene.innerHTML=steps[n]()}
+document.getElementById('play').onclick=()=>{i=0;clearInterval(timer);show(0);timer=setInterval(()=>{i++;if(i>=steps.length){clearInterval(timer);return}show(i)},2200)};
+document.getElementById('reset').onclick=()=>{clearInterval(timer);nodes.forEach(e=>e.className='node');scene.innerHTML='<p class="note">点播放看全流程。</p>'};
+[['s1','v1'],['s2','v2'],['s3','v3']].forEach(([s,v])=>document.getElementById(s).oninput=e=>document.getElementById(v).textContent=e.target.value);
+</script></body></html>
