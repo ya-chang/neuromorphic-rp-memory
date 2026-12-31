@@ -6,11 +6,19 @@
 //! 不支持 chunked 上传与 keep-alive（SDK/本地调用足够，见 docs/API.md）。
 //!
 //! 安全默认（方案 5.5）：只绑 127.0.0.1；绑非回环地址必须带令牌，
-//! 否则拒绝启动。令牌经 Authorization: Bearer 或 X-Xuji-Token 校验。
+//! 否则拒绝启动。回环同样要令牌：xuji-http 主程序未给令牌时自动生成
+//! 随机令牌并打印（--no-token 显式关闭，仅限回环）。令牌经
+//! Authorization: Bearer 或 X-Xuji-Token 校验。
+//! Host/Origin 校验防 DNS rebinding 与跨站 CSRF：Host 必须是回环
+//! 主机名（或绑定地址本身），Origin 若存在必须是回环/绑定地址来源，
+//! Sec-Fetch-Site: cross-site 直接拒绝。
+//! 资源限额：请求行/单头行长、头总长、读超时、并发连接数都有上限。
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use xuji_core::Xuji;
@@ -19,9 +27,55 @@ use xuji_core::Xuji;
 const MAX_BODY: usize = 64 * 1024 * 1024;
 const MAX_SUBJECT: usize = 128;
 const MAX_TEXT: usize = 100_000;
+/// 请求行与单个请求头行长上限（字节，含 CRLF）。
+const MAX_LINE: usize = 8 * 1024;
+/// 请求头总长上限（字节）。
+const MAX_HEADERS_BYTES: usize = 64 * 1024;
 
+#[derive(Clone)]
 pub struct ServerConfig {
     pub token: Option<String>,
+    /// 单次读等待超时（请求行/头/体每段）；防慢速连接长期占线程。
+    pub read_timeout: Duration,
+    /// 并发连接上限；超出直接回 503，不再 spawn 线程。
+    pub max_connections: usize,
+    /// 请求行/单头行长上限（字节）。
+    pub max_line: usize,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            token: None,
+            read_timeout: Duration::from_secs(10),
+            max_connections: 64,
+            max_line: MAX_LINE,
+        }
+    }
+}
+
+/// 生成随机访问令牌（32 位 hex）。优先 /dev/urandom，
+/// 不可用时退化为时间+进程号混合（仍优于无令牌）。
+pub fn generate_token() -> String {
+    let mut buf = [0u8; 16];
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .is_ok();
+    if !filled {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut x = (nanos as u64) ^ ((std::process::id() as u64) << 32) ^ 0x9e37_79b9_7f4a_7c15;
+        for b in buf.iter_mut() {
+            // xorshift64*
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            *b = (x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 56) as u8;
+        }
+    }
+    buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 struct ApiError {
@@ -50,19 +104,62 @@ type ApiResult = Result<(u16, Value), ApiError>;
 /// （令牌在页面输入框填，存 sessionStorage，请求带 Authorization）。
 const INSPECTOR_HTML: &str = include_str!("inspector.html");
 
-/// 在已绑定的 listener 上阻塞服务（每连接一线程）。
+/// 在已绑定的 listener 上阻塞服务（每连接一线程，并发有上限）。
 pub fn serve(listener: TcpListener, xuji: Arc<Xuji>, config: ServerConfig) {
-    let token = Arc::new(config.token);
+    let bound_ip = listener.local_addr().map(|a| a.ip()).ok();
+    let config = Arc::new(config);
+    let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
+                // 并发上限：先占位，超限直接 503，不 spawn
+                if active.fetch_add(1, Ordering::SeqCst) >= config.max_connections {
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    reject_busy(stream);
+                    continue;
+                }
                 let xuji = Arc::clone(&xuji);
-                let token = Arc::clone(&token);
+                let config = Arc::clone(&config);
+                let active = Arc::clone(&active);
                 std::thread::spawn(move || {
-                    let _ = handle(stream, &xuji, token.as_deref());
+                    let _ = handle(stream, &xuji, &config, bound_ip);
+                    active.fetch_sub(1, Ordering::SeqCst);
                 });
             }
             Err(_) => continue,
+        }
+    }
+}
+
+fn reject_busy(mut stream: TcpStream) {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let payload = json!({"error": {"code": "too_many_connections", "message": "并发连接已达上限"}})
+        .to_string();
+    let _ = write!(
+        stream,
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    let _ = stream.flush();
+    graceful_close(&mut stream);
+}
+
+/// 响应后优雅关闭：先 shutdown 写端，再短暂排空客户端已发数据，
+/// 避免未读数据触发 RST 把已写的响应冲掉（如 503/414 提前拒绝时）。
+fn graceful_close(stream: &mut TcpStream) {
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut buf = [0u8; 4096];
+    let mut drained = 0usize;
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                drained += n;
+                if drained > 64 * 1024 {
+                    break;
+                }
+            }
         }
     }
 }
@@ -77,16 +174,29 @@ pub fn check_bind(ip: IpAddr, token: &Option<String>) -> Result<(), String> {
     Ok(())
 }
 
-fn handle(stream: TcpStream, xuji: &Xuji, token: Option<&str>) -> std::io::Result<()> {
+fn handle(
+    stream: TcpStream,
+    xuji: &Xuji,
+    config: &ServerConfig,
+    bound_ip: Option<IpAddr>,
+) -> std::io::Result<()> {
+    let _ = stream.set_read_timeout(Some(config.read_timeout));
+    let _ = stream.set_write_timeout(Some(config.read_timeout));
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
-    let (status, content_type, payload) = match read_request(&mut reader) {
+    let (status, content_type, payload) = match read_request(&mut reader, config.max_line) {
+        Ok(req) if !host_origin_allowed(&req, bound_ip) => (
+            403,
+            "application/json; charset=utf-8",
+            json!({"error": {"code": "forbidden_host_origin", "message": "Host/Origin 校验不通过"}})
+                .to_string(),
+        ),
         Ok(req) if req.method == "GET" && (req.path == "/" || req.path == "/inspector") => (
             200,
             "text/html; charset=utf-8",
             INSPECTOR_HTML.to_string(),
         ),
-        Ok(req) => match route(xuji, token, &req) {
+        Ok(req) => match route(xuji, config.token.as_deref(), &req) {
             Ok((status, value)) => (status, "application/json; charset=utf-8", value.to_string()),
             Err(e) => (
                 e.status,
@@ -104,9 +214,13 @@ fn handle(stream: TcpStream, xuji: &Xuji, token: Option<&str>) -> std::io::Resul
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         413 => "Payload Too Large",
+        414 => "URI Too Long",
+        431 => "Request Header Fields Too Large",
         422 => "Unprocessable Entity",
         _ => "Error",
     };
@@ -115,7 +229,10 @@ fn handle(stream: TcpStream, xuji: &Xuji, token: Option<&str>) -> std::io::Resul
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
         payload.len()
     )?;
-    writer.flush()
+    writer.flush()?;
+    let mut stream = reader.into_inner();
+    graceful_close(&mut stream);
+    Ok(())
 }
 
 struct Request {
@@ -135,11 +252,41 @@ impl Request {
     }
 }
 
-fn read_request(reader: &mut BufReader<TcpStream>) -> Result<Request, ApiError> {
+/// 限长读一行：超过 max_line 字节仍无换行即报错，不无限吞内存。
+fn read_line_limited(
+    reader: &mut BufReader<TcpStream>,
+    max_line: usize,
+    too_long: ApiError,
+) -> Result<String, ApiError> {
     let mut line = String::new();
-    reader
+    let n = reader
+        .by_ref()
+        .take((max_line + 1) as u64)
         .read_line(&mut line)
-        .map_err(|e| ApiError::bad("bad_request", e.to_string()))?;
+        .map_err(io_api_error)?;
+    if n > max_line && !line.ends_with('\n') {
+        return Err(too_long);
+    }
+    Ok(line)
+}
+
+fn io_api_error(e: std::io::Error) -> ApiError {
+    if matches!(
+        e.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ) {
+        ApiError::new(408, "request_timeout", "读取请求超时")
+    } else {
+        ApiError::bad("bad_request", e.to_string())
+    }
+}
+
+fn read_request(reader: &mut BufReader<TcpStream>, max_line: usize) -> Result<Request, ApiError> {
+    let line = read_line_limited(
+        reader,
+        max_line,
+        ApiError::new(414, "uri_too_long", "请求行过长"),
+    )?;
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("").to_string();
@@ -151,12 +298,18 @@ fn read_request(reader: &mut BufReader<TcpStream>) -> Result<Request, ApiError> 
         None => (target, String::new()),
     };
     let mut headers = Vec::new();
+    let mut headers_bytes = 0usize;
     loop {
-        let mut h = String::new();
-        let n = reader
-            .read_line(&mut h)
-            .map_err(|e| ApiError::bad("bad_request", e.to_string()))?;
-        if n == 0 || h.trim().is_empty() {
+        let h = read_line_limited(
+            reader,
+            max_line,
+            ApiError::new(431, "headers_too_large", "请求头行过长"),
+        )?;
+        headers_bytes += h.len();
+        if headers_bytes > MAX_HEADERS_BYTES {
+            return Err(ApiError::new(431, "headers_too_large", "请求头总长超限"));
+        }
+        if h.is_empty() || h.trim().is_empty() {
             break;
         }
         if let Some((k, v)) = h.split_once(':') {
@@ -193,8 +346,74 @@ fn read_request(reader: &mut BufReader<TcpStream>) -> Result<Request, ApiError> 
     let mut body = vec![0u8; len];
     reader
         .read_exact(&mut body)
-        .map_err(|e| ApiError::bad("bad_request", format!("读取请求体失败: {e}")))?;
+        .map_err(|e| match io_api_error(e) {
+            e if e.status == 408 => e,
+            _ => ApiError::bad("bad_request", "读取请求体失败"),
+        })?;
     Ok(Request { body, ..req })
+}
+
+/// Host 头主机名（去端口/IPv6 括号、小写）；非法返回 None。
+fn host_name_of(host: &str) -> Option<String> {
+    let h = host.trim().to_ascii_lowercase();
+    if h.is_empty() || h.chars().any(|c| c.is_whitespace() || c == '/' || c == '@') {
+        return None;
+    }
+    if let Some(rest) = h.strip_prefix('[') {
+        let (name, tail) = rest.split_once(']')?;
+        if !tail.is_empty()
+            && !(tail.starts_with(':') && tail[1..].chars().all(|c| c.is_ascii_digit()))
+        {
+            return None;
+        }
+        return Some(name.to_string());
+    }
+    match h.split_once(':') {
+        Some((name, port)) => {
+            if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            Some(name.to_string())
+        }
+        None => Some(h),
+    }
+}
+
+fn host_allowed(name: &str, bound_ip: Option<IpAddr>) -> bool {
+    if name == "localhost" {
+        return true;
+    }
+    match name.parse::<IpAddr>() {
+        Ok(ip) => ip.is_loopback() || Some(ip) == bound_ip,
+        Err(_) => false,
+    }
+}
+
+/// Host/Origin/Sec-Fetch-Site 校验（防 DNS rebinding + 跨站 CSRF）。
+fn host_origin_allowed(req: &Request, bound_ip: Option<IpAddr>) -> bool {
+    let Some(host) = req.header("host").and_then(host_name_of) else {
+        return false;
+    };
+    if !host_allowed(&host, bound_ip) {
+        return false;
+    }
+    if let Some(origin) = req.header("origin") {
+        let Some(rest) = origin
+            .strip_prefix("http://")
+            .or_else(|| origin.strip_prefix("https://"))
+        else {
+            return false;
+        };
+        let authority = rest.split('/').next().unwrap_or("");
+        match host_name_of(authority) {
+            Some(name) if host_allowed(&name, bound_ip) => {}
+            _ => return false,
+        }
+    }
+    if req.header("sec-fetch-site") == Some("cross-site") {
+        return false;
+    }
+    true
 }
 
 fn token_ok(req: &Request, token: Option<&str>) -> bool {

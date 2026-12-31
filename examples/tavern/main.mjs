@@ -4,7 +4,7 @@
 // 运行：node examples/tavern/main.mjs
 import { XujiClient } from "../../sdk/typescript/dist/index.js";
 
-const xuji = new XujiClient({ baseUrl: process.env.XUJI_URL ?? "http://127.0.0.1:8787" });
+const xuji = new XujiClient({ baseUrl: process.env.XUJI_URL ?? "http://127.0.0.1:8787", token: process.env.XUJI_TOKEN });
 
 // 角色卡（SillyTavern 风格字段的子集，示意）
 const card = {

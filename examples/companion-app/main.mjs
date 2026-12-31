@@ -3,7 +3,7 @@
 // 运行：node examples/companion-app/main.mjs
 import { XujiClient } from "../../sdk/typescript/dist/index.js";
 
-const xuji = new XujiClient({ baseUrl: process.env.XUJI_URL ?? "http://127.0.0.1:8787" });
+const xuji = new XujiClient({ baseUrl: process.env.XUJI_URL ?? "http://127.0.0.1:8787", token: process.env.XUJI_TOKEN });
 
 // 角色 lin 的对话：用户告诉她生日、偏好，后来搬家改地址
 await xuji.record("lin", "user", "我生日是3月14日，我最喜欢的颜色是粉色");

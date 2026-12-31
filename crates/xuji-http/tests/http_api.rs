@@ -5,20 +5,38 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
+use std::time::Duration;
 use xuji_core::Xuji;
-use xuji_http::{serve, ServerConfig};
+
+use xuji_http::{generate_token, serve, ServerConfig};
 
 fn start(token: Option<String>) -> SocketAddr {
+    start_cfg(ServerConfig {
+        token,
+        ..ServerConfig::default()
+    })
+}
+
+fn start_cfg(config: ServerConfig) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {
-        serve(
-            listener,
-            Arc::new(Xuji::in_memory()),
-            ServerConfig { token },
-        );
+        serve(listener, Arc::new(Xuji::in_memory()), config);
     });
     addr
+}
+
+/// 原始请求（可自定义 Host/Origin 等头），返回状态码
+fn req_headers(addr: SocketAddr, raw: &str) -> u16 {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(raw.as_bytes()).unwrap();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    out.split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0)
 }
 
 fn req(
@@ -321,4 +339,113 @@ fn errors_and_token() {
     assert!(xuji_http::check_bind("0.0.0.0".parse().unwrap(), &None).is_err());
     assert!(xuji_http::check_bind("0.0.0.0".parse().unwrap(), &Some("t".into())).is_ok());
     assert!(xuji_http::check_bind("127.0.0.1".parse().unwrap(), &None).is_ok());
+}
+
+#[test]
+fn host_origin_guard() {
+    let addr = start(None);
+    let get = |headers: &str| {
+        req_headers(
+            addr,
+            &format!("GET /healthz HTTP/1.1\r\n{headers}Connection: close\r\n\r\n"),
+        )
+    };
+    assert_eq!(get(&format!("Host: {addr}\r\n")), 200);
+    assert_eq!(get("Host: localhost\r\n"), 200);
+    assert_eq!(get("Host: [::1]:8787\r\n"), 200);
+    // DNS rebinding：Host 是攻击者域名
+    assert_eq!(get("Host: evil.example.com\r\n"), 403);
+    assert_eq!(get("Host: 127.0.0.1.evil.example.com\r\n"), 403);
+    assert_eq!(get(""), 403, "缺 Host 拒绝");
+    // 跨站 CSRF：Host 对、Origin 是攻击者站点（写接口同理）
+    assert_eq!(
+        get(&format!(
+            "Host: {addr}\r\nOrigin: https://evil.example.com\r\n"
+        )),
+        403
+    );
+    assert_eq!(
+        req_headers(addr, &format!(
+            "POST /v1/forget HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example.com\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        )),
+        403
+    );
+    assert_eq!(
+        get(&format!("Host: {addr}\r\nSec-Fetch-Site: cross-site\r\n")),
+        403
+    );
+    // 同源管理台 Origin 放行
+    assert_eq!(
+        get(&format!("Host: {addr}\r\nOrigin: http://{addr}\r\n")),
+        200
+    );
+}
+
+#[test]
+fn http_limits_line_timeout_concurrency() {
+    // 行长：请求行与单头超限
+    let addr = start(None);
+    let long_path = "a".repeat(9000);
+    assert_eq!(
+        req_headers(
+            addr,
+            &format!("GET /{long_path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+        ),
+        414
+    );
+    let long_header = "b".repeat(9000);
+    assert_eq!(
+        req_headers(addr, &format!(
+            "GET /healthz HTTP/1.1\r\nHost: {addr}\r\nX-Big: {long_header}\r\nConnection: close\r\n\r\n"
+        )),
+        431
+    );
+    // 服务未被打挂
+    assert_eq!(req(addr, "GET", "/healthz", None, None).0, 200);
+
+    // 读超时：发一半就挂着，服务端应在超时后回 408 并断开
+    let addr = start_cfg(ServerConfig {
+        read_timeout: Duration::from_millis(300),
+        ..ServerConfig::default()
+    });
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+        .unwrap();
+    let t0 = std::time::Instant::now();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    assert!(out.contains("408"), "应回 408: {out}");
+    assert!(t0.elapsed() < Duration::from_secs(4), "超时应及时断开");
+
+    // 并发上限：1 条慢连接占满，第 2 条直接 503；释放后恢复
+    let addr = start_cfg(ServerConfig {
+        max_connections: 1,
+        read_timeout: Duration::from_secs(10),
+        ..ServerConfig::default()
+    });
+    let mut slow = TcpStream::connect(addr).unwrap();
+    slow.write_all(b"GET /healthz HTTP/1.1\r\n").unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(req(addr, "GET", "/healthz", None, None).0, 503);
+    drop(slow);
+    // 等服务端回收占位
+    let mut ok = false;
+    for _ in 0..50 {
+        if req(addr, "GET", "/healthz", None, None).0 == 200 {
+            ok = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(ok, "慢连接释放后应恢复服务");
+}
+
+#[test]
+fn generated_token_shape() {
+    let a = generate_token();
+    let b = generate_token();
+    assert_eq!(a.len(), 32);
+    assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_ne!(a, b);
 }
