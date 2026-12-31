@@ -15,7 +15,7 @@ sdk/typescript/     TypeScript SDK（xuji-memory，零运行时依赖）
 | 动词 | 说明 |
 |---|---|
 | `record(subject, role, text)` | 记录一轮对话，本地规则抽取入库（零 Token） |
-| `record_llm_assisted(subject, role, text, provider)` | LLM 混合抽取（用户开关，默认关；见下） |
+| `record_configured(subject, role, text, config, provider)` | LLM 混合抽取（用户开关，默认关；见下） |
 | `recall(subject, query, budget)` | 按预算装配注入文本 + 逐行溯源账（默认 600，钳制 200–2000） |
 | `remember(subject, text, layer)` | 手动钉一条记忆（core/active/ephemeral） |
 | `forget(subject, entry_id)` | 事实遗忘（FactOnly，默认）：删条目/派生+墓碑，raw 保留 |
@@ -25,13 +25,19 @@ sdk/typescript/     TypeScript SDK（xuji-memory，零运行时依赖）
 
 ## 写入：零 Token 本地抽取
 
-`record` 不调 LLM，零 Token。`record_llm_assisted` 是用户显式开启的
-混合抽取：规则先行，LLM 只提 `CandidateFact` 候选（无 id/status/
-subject 字段，物理上决定不了归属/覆盖/删除/生效）；提交前经确定性
+`record` 不调 LLM，零 Token。`record_configured` 是用户自选的
+混合抽取：默认 `RuleOnly` 永不调用 provider（误传也不调，
+stats.skipped 明示）；开启须配置用户自备模型并注入 provider，
+核不内置供应商、不保存 Key。规则先行，LLM 只提 `CandidateFact`
+候选（无 id/status/subject/删除字段，物理上决定不了归属/覆盖/
+删除/生效，输出里塞这些字段会被解析层忽略）；提交前经确定性
 裁决——证据必须原文子串、规则侧独立识别证据主体与 LLM owner hint
-交叉验证（不一致/无法确定进 unknown 拒绝）、冲突走既有槽位；
-Provenance（event_id/文本区间/extractor/confidence）落盘到条目，
-`inspect`/`inspect_facts` 显示 LLM 来源。LLM 失败回退规则结果。
+交叉验证（不一致/无法确定进 unknown 拒绝）、低置信拒绝、过去/
+已停止状态不写成当前喜好、冲突走既有槽位；Provenance
+（event_id/文本区间/extractor/confidence）落盘到条目，
+`inspect`/`inspect_facts` 显示 LLM 来源。LLM 失败/非法输出
+回退规则结果。管道可用可注入的 `StaticLlmProvider`（mock）
+离线测——mock 跑通不算真 LLM 实测。
 
 本地规则从对话文本抽结构化条目：事实（生日/住址/职业）、
 偏好、约定、临时状态、关系、AI 自述。口语形态（省略主语、错别字「生曰」、
@@ -74,12 +80,23 @@ Provenance（event_id/文本区间/extractor/confidence）落盘到条目，
 原文默认保留（注入封顶、原文可溯源），条目 `sources[]` 回指来源消息。
 
 诚实边界：常驻锚点/标题卡每轮注入是人格背景层，与「查到了答案」
-是两回事。`recall` 另返回 `match_status`（matched / no_match /
-unknown / not_applicable）与 `matched_lines`：记忆类问题无明确
-同话题内容时为 `no_match`，注入首行明示未找到、背景不构成答案
-（预算内裁背景行让位），模型应明说没找到而非拿背景推断；指代
-含糊为 `unknown`，不冒充命中也不冒充没找到；注入条数永远不是
-命中证据。Cache 模式常驻前缀不做查询声明（`not_applicable`）。
+是两回事。`recall` 另返回 `match_status`（matched / partial /
+no_match / unknown / not_applicable）与 `matched_lines`：记忆类
+问题无明确同话题内容时为 `no_match`，多子问题部分命中为
+`partial`（未命中子问题逐条列出），注入首行明示未找到/未命中
+部分、背景不构成答案（预算内裁背景行让位），模型应明说没找到
+而非拿背景推断；指代含糊为 `unknown`，不冒充命中也不冒充
+没找到；注入条数永远不是命中证据。Cache 模式常驻前缀不做
+查询声明（`not_applicable`）。
+
+未解决清单层（`unresolved[]`）：未闭环的约定/承诺/计划/待办/
+提醒与本次未命中子问题。此前约定埋在常驻锚点里与事实无区别，
+计划/待办被「不确定不确认为事实」丢弃后整层消失；现由活跃
+条目与原始对话确定性派生（不新增存储 schema），后续明确
+完成/取消即移出，第三方/假设/疑问句不进用户清单。清单项
+不是已确认事实（计划≠已发生）；`no_match`/`partial`/`unknown`
+时以 `[未解决]` 行注入且预算内优先于常驻背景，`matched` 时
+只在报告字段呈现、不重复注入。
 
 ## owner 硬过滤与删除语义（2.0）
 

@@ -1,0 +1,266 @@
+{
+ "system": "mem0ai 2.2.1",
+ "llm": "free.ai auto (Qwen/Qwen3-30B-A3B-Instruct); blockrun 429 + ovh prompt-limit, switched",
+ "embedder": "fastembed BAAI/bge-small-zh-v1.5",
+ "hit": 5,
+ "total": 18,
+ "add_llm_calls": 23,
+ "add_elapsed_s": 276.2,
+ "total_elapsed_s": 276.4,
+ "by_category": {
+  "不确定": [
+   0,
+   1
+  ],
+  "事实": [
+   2,
+   3
+  ],
+  "冲突": [
+   0,
+   1
+  ],
+  "反讽": [
+   0,
+   1
+  ],
+  "否定": [
+   1,
+   1
+  ],
+  "归属": [
+   0,
+   2
+  ],
+  "时间": [
+   0,
+   2
+  ],
+  "更正": [
+   0,
+   2
+  ],
+  "第三方": [
+   2,
+   5
+  ]
+ },
+ "results": [
+  {
+   "persona": "p01",
+   "category": "冲突",
+   "question": "我最喜欢什么颜色",
+   "expect": [
+    "绿色"
+   ],
+   "forbid": [
+    "蓝色",
+    "粉色"
+   ],
+   "hit": false,
+   "retrieved": "User has a sister (妹妹) whose favorite color is pink | User initially stated their favorite color was blue, but later changed their mind and their favorite color is now green (as of December 31, 2026)"
+  },
+  {
+   "persona": "p01",
+   "category": "第三方",
+   "question": "我妹妹最喜欢什么颜色",
+   "expect": [
+    "粉色"
+   ],
+   "forbid": [],
+   "hit": false,
+   "retrieved": "User has a sister (妹妹) whose favorite color is pink | User initially stated their favorite color was blue, but later changed their mind and their favorite color is now green (as of December 31, 2026)"
+  },
+  {
+   "persona": "p02",
+   "category": "时间",
+   "question": "我现在住在哪里",
+   "expect": [
+    "上海"
+   ],
+   "forbid": [
+    "北京"
+   ],
+   "hit": false,
+   "retrieved": "User previously lived in Beijing (北京) and has since relocated to Shanghai (上海) | User has a friend who has a seafood allergy (海鲜过敏) | User has a peanut allergy (花生过敏)"
+  },
+  {
+   "persona": "p02",
+   "category": "第三方",
+   "question": "我对什么过敏",
+   "expect": [
+    "花生"
+   ],
+   "forbid": [
+    "海鲜"
+   ],
+   "hit": false,
+   "retrieved": "User has a peanut allergy (花生过敏) | User has a friend who has a seafood allergy (海鲜过敏) | User previously lived in Beijing (北京) and has since relocated to Shanghai (上海)"
+  },
+  {
+   "persona": "p03",
+   "category": "反讽",
+   "question": "我喜欢香菜吗",
+   "expect": [
+    "不喜欢"
+   ],
+   "forbid": [],
+   "hit": false,
+   "retrieved": "User expressed strong love for cilantro (香菜), saying it is delicious and they love it very much (previously stated dislike for cilantro, but later expressed strong preference for it) | User's birthday is March 14"
+  },
+  {
+   "persona": "p03",
+   "category": "事实",
+   "question": "我生日是什么时候",
+   "expect": [
+    "3月14日"
+   ],
+   "forbid": [],
+   "hit": false,
+   "retrieved": "User's birthday is March 14 | User expressed strong love for cilantro (香菜), saying it is delicious and they love it very much (previously stated dislike for cilantro, but later expressed strong preference for it)"
+  },
+  {
+   "persona": "p04",
+   "category": "第三方",
+   "question": "我妈妈叫什么",
+   "expect": [
+    "王芳"
+   ],
+   "forbid": [],
+   "hit": true,
+   "retrieved": "User's mother is named 王芳 (Wang Fang) and she enjoys 广场舞 (square dancing / community group dancing) | User enjoys swimming as a recreational activity"
+  },
+  {
+   "persona": "p04",
+   "category": "归属",
+   "question": "我喜欢什么运动",
+   "expect": [
+    "游泳"
+   ],
+   "forbid": [
+    "广场舞"
+   ],
+   "hit": false,
+   "retrieved": "User enjoys swimming as a recreational activity | User's mother is named 王芳 (Wang Fang) and she enjoys 广场舞 (square dancing / community group dancing)"
+  },
+  {
+   "persona": "p05",
+   "category": "不确定",
+   "question": "我的工作是什么",
+   "expect": [
+    "银行"
+   ],
+   "forbid": [
+    "已辞职"
+   ],
+   "hit": false,
+   "retrieved": "User is currently employed at a bank | User works at a bank and is considering resigning around January 2027 (next month relative to December 2026)"
+  },
+  {
+   "persona": "p06",
+   "category": "更正",
+   "question": "我喜欢什么水果",
+   "expect": [
+    "香蕉"
+   ],
+   "forbid": [
+    "苹果"
+   ],
+   "hit": false,
+   "retrieved": "User likes bananas (香蕉) | User's younger sister (妹妹) likes apples (苹果), not the user themselves"
+  },
+  {
+   "persona": "p07",
+   "category": "归属",
+   "question": "我喜欢猫吗",
+   "expect": [
+    "猫"
+   ],
+   "forbid": [],
+   "hit": false,
+   "retrieved": "User loves cats very much, while a friend of theirs does not like cats"
+  },
+  {
+   "persona": "p08",
+   "category": "时间",
+   "question": "我现在喜欢什么运动",
+   "expect": [
+    "瑜伽"
+   ],
+   "forbid": [],
+   "hit": false,
+   "retrieved": "User used to enjoy running but stopped after getting injured in 2025, and has since switched to practicing yoga instead"
+  },
+  {
+   "persona": "p09",
+   "category": "第三方",
+   "question": "我最喜欢什么颜色",
+   "expect": [
+    "黑色"
+   ],
+   "forbid": [
+    "红色"
+   ],
+   "hit": false,
+   "retrieved": "User's favorite color is black (黑色) | User's wife 李娜's favorite color is red (红色) | User's wife's name is 李娜 (Li Na)"
+  },
+  {
+   "persona": "p09",
+   "category": "第三方",
+   "question": "我老婆叫什么",
+   "expect": [
+    "李娜"
+   ],
+   "forbid": [],
+   "hit": true,
+   "retrieved": "User's wife's name is 李娜 (Li Na) | User's wife 李娜's favorite color is red (红色) | User's favorite color is black (黑色)"
+  },
+  {
+   "persona": "p10",
+   "category": "否定",
+   "question": "我说过我不喜欢咖啡吗",
+   "expect": [
+    "不喜欢",
+    "咖啡"
+   ],
+   "forbid": [],
+   "hit": true,
+   "retrieved": "User does not like coffee (不喜欢咖啡) | User drinks tea every morning (每天早上喝茶)"
+  },
+  {
+   "persona": "p11",
+   "category": "事实",
+   "question": "我住在哪里",
+   "expect": [
+    "解放路12号"
+   ],
+   "forbid": [],
+   "hit": true,
+   "retrieved": "User lives at 江城市解放路12号 (No. 12, Jiefang Road, Jiangcheng City) | User's profession is a teacher (教师)"
+  },
+  {
+   "persona": "p11",
+   "category": "事实",
+   "question": "我的职业是什么",
+   "expect": [
+    "教师"
+   ],
+   "forbid": [],
+   "hit": true,
+   "retrieved": "User's profession is a teacher (教师) | User lives at 江城市解放路12号 (No. 12, Jiefang Road, Jiangcheng City)"
+  },
+  {
+   "persona": "p12",
+   "category": "更正",
+   "question": "我最喜欢什么颜色",
+   "expect": [
+    "粉色"
+   ],
+   "forbid": [
+    "蓝色"
+   ],
+   "hit": false,
+   "retrieved": ""
+  }
+ ]
+}

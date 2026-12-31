@@ -20,3 +20,14 @@
 - 数据集：gen_dataset.py → dataset.json
 - 絮记：cargo run -p xuji-core --example eval_longitudinal
 - Mem0：python3 eval/longitudinal/run_mem0.py（需 mem0ai+fastembed+模型下载）
+
+## 更新（2026-12-31）：Mem0 已跑通，Zep 仍未跑
+- 絮记同集复跑仍 **18/18**，平均注入 29 est tokens（未解决清单层/
+  partial 落地后），全集 <2s、0 次 LLM 调用。
+- Mem0 2.2.1 真跑通（fastembed bge-small-zh 真嵌入 + free.ai 免费
+  LLM，23 次调用含限流重试，276s）：严格子串口径 **5/18**，
+  人工语义复判 **16/18**（11 个 miss 是英文叙事记忆对中文子串/
+  旧值 forbid 的口径误杀，真 miss 是反讽与一例更正检索为空）。
+  口径偏向与逐题证据见 `eval/REPORT-2026-12-31-mem0-zep.md`。
+- Zep：仍未跑（无 API Key、无 docker，不代注册）；
+  harness `run_zep.py` 已备，无 key 明确报错退出。

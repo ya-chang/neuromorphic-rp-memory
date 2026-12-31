@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xuji-memory"
+version = "0.3.2"
+description = "絮记 Xuji 文本记忆引擎 Python SDK：本地 HTTP API 六动词封装，零运行时依赖"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.9"
+keywords = ["xuji", "memory", "ai-memory", "llm", "agent", "sdk", "絮记"]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/yac0v0/xuji#readme"
+Repository = "https://github.com/yac0v0/xuji"
+
+[tool.setuptools.packages.find]
+where = ["src"]

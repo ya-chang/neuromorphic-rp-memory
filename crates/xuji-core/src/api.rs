@@ -48,6 +48,25 @@ fn default_match_status() -> String {
 /// 返回条数冒充了命中。声明明说未找到、背景不构成答案。
 pub const NO_MATCH_NOTICE: &str = "[记忆检索] 未找到与该问题明确相关的内容。以下条目是常驻背景，不构成对该问题的答案；若其中无明确答案，应明说没找到，不要推断。";
 
+/// 未解决清单层的一项（Latent 四层的 open-loops 层，絮记此前整层缺失）：
+/// 约定/承诺/计划/待办/提醒等尚未闭环事项，以及本次查询未命中的
+/// 子问题。清单项不是已确认事实——计划/待办按「未解决」呈现，
+/// 不得当作已发生/已生效事实引用。由活跃条目与原始对话确定性
+/// 派生（不新增存储 schema，export/import 随 raw/条目自然携带），
+/// 后续明确完成/取消的事项会被移出清单（见 collect_unresolved）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnresolvedItem {
+    pub text: String,
+    /// commitment（约定/承诺）/ plan（计划/打算）/ pending（待办/还没）
+    /// / reminder（提醒）/ unanswered_query（本次查询未命中子问题）。
+    pub kind: String,
+    /// entry（活跃条目派生）/ raw（原始对话派生）/ query（本次查询）。
+    pub source: String,
+    /// 来源条目 id（source=entry 时），可 forget/retrieve_original。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecallReport {
     pub subject: String,
@@ -60,6 +79,9 @@ pub struct RecallReport {
     pub summaries: Vec<String>,
     /// 查询与注入的明确相关性判定（确定性规则，非语义保证）：
     /// - `matched`：至少一条注入行/摘要与问题明确同话题；
+    /// - `partial`：多子问题查询部分命中、部分未命中，未命中
+    ///   子问题列入 `unresolved`（kind=unanswered_query）且
+    ///   `notice` 明示，不得用背景推断未命中部分；
     /// - `no_match`：记忆类问题，但注入中无明确相关内容，
     ///   常驻背景不构成答案，`notice` 非空且已注入首行；
     /// - `unknown`：指代含糊（如「还记得吗」「那个呢」），
@@ -74,9 +96,16 @@ pub struct RecallReport {
     /// 也不是答案正确性的证明）。
     #[serde(default)]
     pub matched_lines: usize,
-    /// `no_match` 时的未找到声明文本，其余状态为 None。
+    /// `no_match`/`partial` 时的未找到声明文本，其余状态为 None。
     #[serde(default)]
     pub notice: Option<String>,
+    /// 未解决清单层：未闭环的约定/计划/待办/提醒 +
+    /// 本次未命中子问题。`no_match`/`partial`/`unknown` 时清单
+    /// 以 `[未解决] …` 行注入（kind=unresolved，预算内优先于
+    /// 常驻背景）；`matched` 时只在报告字段呈现、不重复注入，
+    /// 避免已命中的约定在注入里出现两次。清单项不是已确认事实。
+    #[serde(default)]
+    pub unresolved: Vec<UnresolvedItem>,
 }
 
 /// 条目来源原文（溯源）：来源消息 id + 角色 + 原文。
@@ -319,37 +348,281 @@ fn line_matches(query: &str, topics: &[String], line: &str) -> bool {
     !extra && (!shared.is_empty() || !slot_covered.is_empty())
 }
 
-/// 返回 (match_status, matched_lines)。
-fn assess_match(query: &str, lines: &[RecallLine], summaries: &[String]) -> (String, usize) {
-    let topics = topic_bigrams(query);
+/// 单子问题判定：None=非记忆类/指代含糊（不参与 partial 统计），
+/// Some(命中行下标集, 命中摘要数)。
+fn clause_match(
+    clause: &str,
+    lines: &[RecallLine],
+    summaries: &[String],
+) -> Option<(Vec<usize>, usize)> {
+    let topics = topic_bigrams(clause);
     let slot_cue = SLOT_MARKERS
         .iter()
-        .any(|(words, _)| words.iter().any(|w| query.contains(w)));
-    let memory_cue = query.contains('我')
-        || query.contains("记得")
-        || query.contains("说过")
-        || query.contains("约定")
-        || !queried_relations(query).is_empty()
+        .any(|(words, _)| words.iter().any(|w| clause.contains(w)));
+    let memory_cue = clause.contains('我')
+        || clause.contains("记得")
+        || clause.contains("说过")
+        || clause.contains("约定")
+        || !queried_relations(clause).is_empty()
         || slot_cue;
-    if !memory_cue {
-        return ("not_applicable".into(), 0);
+    if !memory_cue || topics.is_empty() {
+        return None;
     }
-    if topics.is_empty() {
-        return ("unknown".into(), 0);
-    }
-    let matched = lines
+    let idx: Vec<usize> = lines
         .iter()
-        .filter(|l| line_matches(query, &topics, &l.text))
-        .count()
-        + summaries
-            .iter()
-            .filter(|s| line_matches(query, &topics, s))
-            .count();
-    if matched > 0 {
-        ("matched".into(), matched)
-    } else {
-        ("no_match".into(), 0)
+        .enumerate()
+        .filter(|(_, l)| line_matches(clause, &topics, &l.text))
+        .map(|(i, _)| i)
+        .collect();
+    let sum = summaries
+        .iter()
+        .filter(|s| line_matches(clause, &topics, s))
+        .count();
+    Some((idx, sum))
+}
+
+/// 多子问题切分（「生日是哪天，我的血型是什么」）。单子问题返回
+/// 原查询一项，判定口径与此前逐字一致。
+fn split_clauses(query: &str) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for seg in query.split(['，', ',', '、', '；', ';', '？', '?']) {
+        let mut rest = seg.trim();
+        loop {
+            let cut = ["还有", "以及", "另外"]
+                .iter()
+                .filter_map(|w| rest.find(w).map(|i| (i, w.len())))
+                .filter(|(i, _)| *i > 0)
+                .min();
+            match cut {
+                Some((i, len)) => {
+                    let (head, tail) = rest.split_at(i);
+                    if !head.trim().is_empty() {
+                        parts.push(head.trim().to_string());
+                    }
+                    rest = tail[len..].trim();
+                }
+                None => break,
+            }
+        }
+        if !rest.is_empty() {
+            parts.push(rest.to_string());
+        }
     }
+    if parts.is_empty() {
+        vec![query.to_string()]
+    } else {
+        parts
+    }
+}
+
+/// 返回 (match_status, matched_lines, 未命中子问题)。
+/// 此前多子问题整句判定：槽位门任一子问题不满足即整句 no_match，
+/// 已命中的子问题也被报未找到（partial 整层缺失）。现逐子问题
+/// 判定：全命中 matched、全未命中 no_match、混合 partial。
+fn assess_match(
+    query: &str,
+    lines: &[RecallLine],
+    summaries: &[String],
+) -> (String, usize, Vec<String>) {
+    let clauses = split_clauses(query);
+    let judged: Vec<(String, Vec<usize>, usize)> = clauses
+        .into_iter()
+        .filter_map(|c| clause_match(&c, lines, summaries).map(|(i, s)| (c, i, s)))
+        .collect();
+    if judged.is_empty() {
+        // 与此前口径一致：无记忆线索 not_applicable，指代含糊 unknown。
+        let slot_cue = SLOT_MARKERS
+            .iter()
+            .any(|(words, _)| words.iter().any(|w| query.contains(w)));
+        let memory_cue = query.contains('我')
+            || query.contains("记得")
+            || query.contains("说过")
+            || query.contains("约定")
+            || !queried_relations(query).is_empty()
+            || slot_cue;
+        return if memory_cue {
+            ("unknown".into(), 0, Vec::new())
+        } else {
+            ("not_applicable".into(), 0, Vec::new())
+        };
+    }
+    let mut matched_idx: Vec<usize> = Vec::new();
+    let mut matched_sum = 0usize;
+    let mut unanswered: Vec<String> = Vec::new();
+    for (clause, idx, sum) in &judged {
+        if idx.is_empty() && *sum == 0 {
+            unanswered.push(clause.clone());
+        } else {
+            for i in idx {
+                if !matched_idx.contains(i) {
+                    matched_idx.push(*i);
+                }
+            }
+            matched_sum += sum;
+        }
+    }
+    let matched_lines = matched_idx.len() + matched_sum;
+    if unanswered.is_empty() {
+        ("matched".into(), matched_lines, unanswered)
+    } else if matched_lines == 0 {
+        ("no_match".into(), 0, unanswered)
+    } else {
+        ("partial".into(), matched_lines, unanswered)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 未解决清单层派生：活跃条目（约定/承诺/计划/待办标记）+ 原始对话
+// 中的显式 open-loop（计划/打算/还没/提醒我…）。计划类此前被
+// 「不确定不确认为事实」整段丢弃——作为事实丢弃是对的，但作为
+// 未解决事项整层消失是缺口：清单层以未解决身份呈现，不冒充事实。
+// ---------------------------------------------------------------------------
+
+const OPEN_LOOP_MARKERS: &[(&str, &str)] = &[
+    ("提醒我", "reminder"),
+    ("记得提醒", "reminder"),
+    ("待办", "pending"),
+    ("还没", "pending"),
+    ("尚未", "pending"),
+    ("没来得及", "pending"),
+    ("计划", "plan"),
+    ("打算", "plan"),
+    ("下次要", "plan"),
+    ("回头要", "plan"),
+];
+
+const COMPLETION_MARKERS: &[&str] = &[
+    "已经",
+    "搞定了",
+    "完成了",
+    "取消了",
+    "不用了",
+    "解决了",
+    "去过了",
+    "买好了",
+    "交好了",
+];
+
+fn shared_bigrams(a: &str, b: &str) -> usize {
+    topic_bigrams(a)
+        .iter()
+        .filter(|t| b.contains(t.as_str()))
+        .count()
+}
+
+/// 后续原始消息是否明确闭环了该事项（完成标记 + 话题重叠）。
+/// 保守口径：无话题重叠的「已经好了」不误杀清单项。
+fn is_resolved_after(sess: &crate::memory::SessionMemory, after_id: i64, text: &str) -> bool {
+    sess.raw.iter().any(|m| {
+        m.id > after_id
+            && m.r == "user"
+            && COMPLETION_MARKERS.iter().any(|w| m.c.contains(w))
+            && shared_bigrams(text, &m.c) >= 1
+    })
+}
+
+fn collect_unresolved(xuji: &Xuji, subject: &str) -> Vec<UnresolvedItem> {
+    xuji.mem.mutate_session(subject, |sess| {
+        let cur = current_turn(sess);
+        let mut items: Vec<UnresolvedItem> = Vec::new();
+        // (a) 活跃条目：约定/承诺/计划类别或待办标记。历史层
+        // （superseded/expired）是已闭环/已替代，不进清单。
+        for e in &sess.mem {
+            if e.is_history() || (e.valid_until > 0 && cur > e.valid_until) {
+                continue;
+            }
+            let kind = if ["承诺", "约定"].contains(&e.cat.as_str())
+                || e.c.starts_with("约定：")
+                || e.c.starts_with("承诺：")
+            {
+                Some("commitment")
+            } else if e.cat == "计划" || e.c.starts_with("计划：") {
+                Some("plan")
+            } else if e.cat == "待办"
+                || e.c.starts_with("待办：")
+                || ["还没", "尚未", "未完成"].iter().any(|w| e.c.contains(w))
+            {
+                Some("pending")
+            } else {
+                None
+            };
+            let Some(kind) = kind else { continue };
+            if items.iter().any(|i: &UnresolvedItem| i.text == e.c) {
+                continue;
+            }
+            let after = e.src_ids.iter().max().copied().unwrap_or(0);
+            if after > 0 && is_resolved_after(sess, after, &e.c) {
+                continue;
+            }
+            items.push(UnresolvedItem {
+                text: e.c.clone(),
+                kind: kind.into(),
+                source: "entry".into(),
+                entry_id: Some(entry_id(e)),
+            });
+        }
+        // (b) 原始对话 open-loop：仅 user 角色、显式标记、非假设/
+        // 非疑问/非第三方主语；删除墓碑命中的不复活。
+        for m in &sess.raw {
+            if m.r != "user" {
+                continue;
+            }
+            for seg in m.c.split(['，', ',', '。', '；', ';', '！', '!']) {
+                let seg = seg.trim();
+                if seg.chars().count() < 4 || seg.ends_with('吗') || seg.contains('？') {
+                    continue;
+                }
+                if ["如果", "要是", "假如", "梦到", "梦见"]
+                    .iter()
+                    .any(|w| seg.starts_with(w))
+                {
+                    continue;
+                }
+                // 闭环句本身不是 open-loop（「大理旅行计划取消了」
+                // 含计划标记，但它是完成事件）。
+                if COMPLETION_MARKERS.iter().any(|w| seg.contains(w)) && !seg.contains("还没") {
+                    continue;
+                }
+                // 第三方主语的计划不冒充用户清单（「我妹妹计划…」）。
+                let third_party = crate::owner::RELATION_NOUNS.iter().any(|noun| {
+                    *noun != "公司"
+                        && (seg.starts_with(&format!("我{noun}"))
+                            || seg.starts_with(&format!("我的{noun}"))
+                            || seg.starts_with(noun))
+                });
+                if third_party {
+                    continue;
+                }
+                let Some((_, kind)) = OPEN_LOOP_MARKERS.iter().find(|(w, _)| seg.contains(w))
+                else {
+                    continue;
+                };
+                if sess
+                    .deleted
+                    .iter()
+                    .any(|d| d.chars().count() >= 2 && seg.contains(d.as_str()))
+                {
+                    continue;
+                }
+                // 与已有清单项话题高度重叠 = 同一事项，不重复列。
+                if items.iter().any(|i| shared_bigrams(&i.text, seg) >= 2) {
+                    continue;
+                }
+                if is_resolved_after(sess, m.id, seg) {
+                    continue;
+                }
+                let text: String = seg.chars().take(60).collect();
+                items.push(UnresolvedItem {
+                    text,
+                    kind: (*kind).into(),
+                    source: "raw".into(),
+                    entry_id: None,
+                });
+            }
+        }
+        items.truncate(8);
+        items
+    })
 }
 
 impl Default for Xuji {
@@ -391,9 +664,44 @@ impl Xuji {
         }
     }
 
-    /// LLM 混合抽取（用户显式开启才调用；默认 record() 零 Token）。
+    /// 按用户配置记录：默认 `RuleOnly`（零 Token）永不调用
+    /// provider，哪怕宿主误传了 provider；`LlmAssisted` 还须
+    /// 配置了用户自备模型（[`ExtractionConfig::llm`]）且注入
+    /// provider，三者齐备才真调 LLM。跳过时 stats.skipped=true、
+    /// llm_calls=0。宿主把开关/模型选择存自己的设置里，每轮
+    /// 传配置进来——核不内置供应商、不保存 Key。
+    ///
+    /// [`ExtractionConfig::llm`]: crate::extraction::ExtractionConfig
+    pub fn record_configured<P: crate::extraction::LlmProvider>(
+        &self,
+        subject: &str,
+        role: &str,
+        text: &str,
+        config: &crate::extraction::ExtractionConfig,
+        provider: Option<P>,
+    ) -> (RecordReport, crate::extraction_llm::LlmStats) {
+        use crate::extraction::ExtractionMode;
+        match (config.effective_mode(), provider) {
+            (ExtractionMode::LlmAssisted, Some(p)) => {
+                self.record_llm_assisted(subject, role, text, p)
+            }
+            _ => {
+                let report = self.record(subject, role, text);
+                let stats = crate::extraction_llm::LlmStats {
+                    skipped: true,
+                    ..Default::default()
+                };
+                (report, stats)
+            }
+        }
+    }
+
+    /// LLM 混合抽取（调用本函数即显式开启；默认 record() 零 Token，
+    /// 带开关的宿主应走 [`Self::record_configured`]）。
     /// 规则先行入库，LLM 只提候选，经确定性裁决后走既有冲突槽位提交；
-    /// LLM 失败回退规则结果，不阻塞、不丢已入库事实。
+    /// LLM 失败回退规则结果，不阻塞、不丢已入库事实。候选类型上
+    /// 没有 id/subject/status/删除字段，模型输出里塞这些字段会被
+    /// 解析层忽略，归属/覆盖/删除/生效全由核内确定性规则决定。
     pub fn record_llm_assisted<P: crate::extraction::LlmProvider>(
         &self,
         subject: &str,
@@ -497,23 +805,62 @@ impl Xuji {
         // 无明确命中时把未找到声明放注入首行（模型看得见），
         // 预算内从尾部裁背景行给声明让位，总量仍 ≤ budget。
         let budget = crate::memory::clamp_token_budget(budget);
-        let (match_status, matched_lines) = assess_match(query, &lines, &ctx.summaries);
-        let notice = if match_status == "no_match" {
-            lines.insert(
-                0,
-                RecallLine {
-                    est_tokens: est_tokens(NO_MATCH_NOTICE),
-                    text: NO_MATCH_NOTICE.into(),
-                    kind: "notice".into(),
-                },
-            );
-            while lines.len() > 1 && lines.iter().map(|l| l.est_tokens).sum::<usize>() > budget {
-                lines.pop();
+        let (match_status, matched_lines, unanswered) = assess_match(query, &lines, &ctx.summaries);
+        // 未解决清单层：未闭环事项 + 本次未命中子问题。
+        let mut unresolved = collect_unresolved(self, subject);
+        if match_status == "no_match" || match_status == "partial" {
+            for clause in &unanswered {
+                unresolved.push(UnresolvedItem {
+                    text: clause.clone(),
+                    kind: "unanswered_query".into(),
+                    source: "query".into(),
+                    entry_id: None,
+                });
             }
-            Some(NO_MATCH_NOTICE.to_string())
-        } else {
-            None
+        }
+        let notice = match match_status.as_str() {
+            "no_match" => Some(NO_MATCH_NOTICE.to_string()),
+            "partial" => Some(format!(
+                "[记忆检索] 部分命中：以下子问题未找到明确相关内容：{}。常驻背景不构成对未命中部分的答案，应明说该部分没找到，不要推断。",
+                unanswered.join("；")
+            )),
+            _ => None,
         };
+        // 注入组装：声明首行，未解决清单紧随（无/部分命中与
+        // unknown 时），常驻背景最后且预算内先裁背景。matched
+        // 时清单只进报告字段，不与已注入的约定行重复。
+        let mut head: Vec<RecallLine> = Vec::new();
+        if let Some(n) = &notice {
+            head.push(RecallLine {
+                est_tokens: est_tokens(n),
+                text: n.clone(),
+                kind: "notice".into(),
+            });
+        }
+        if match_status != "matched" && match_status != "not_applicable" {
+            for item in unresolved
+                .iter()
+                .filter(|i| i.kind != "unanswered_query")
+                .take(3)
+            {
+                let text = format!("[未解决] {}", item.text);
+                // 同文背景行由清单行替代，不重复注入同一事项。
+                lines.retain(|l| l.text != item.text);
+                head.push(RecallLine {
+                    est_tokens: est_tokens(&text),
+                    text,
+                    kind: "unresolved".into(),
+                });
+            }
+        }
+        let protected = head.len();
+        head.append(&mut lines);
+        lines = head;
+        while lines.len() > protected.max(1)
+            && lines.iter().map(|l| l.est_tokens).sum::<usize>() > budget
+        {
+            lines.pop();
+        }
         let est: usize = lines.iter().map(|l| l.est_tokens).sum();
         let injection = lines
             .iter()
@@ -530,6 +877,7 @@ impl Xuji {
             match_status,
             matched_lines,
             notice,
+            unresolved,
         }
     }
 
@@ -598,6 +946,9 @@ impl Xuji {
                         match_status: "not_applicable".into(),
                         matched_lines: 0,
                         notice: None,
+                        // 清单层在报告字段呈现；注入保持常驻前缀
+                        // 字节稳定，不因清单变化污染 KV-cache。
+                        unresolved: collect_unresolved(self, subject),
                     },
                     h,
                 )

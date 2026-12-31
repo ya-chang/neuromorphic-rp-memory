@@ -38,7 +38,7 @@ export interface RecallLine {
   text: string;
   /** 本地估算 Token（预算裁剪口径，非 API 真实 usage） */
   est_tokens: number;
-  kind: "anchor" | "relevant" | "notice" | string;
+  kind: "anchor" | "relevant" | "notice" | "unresolved" | string;
 }
 
 export interface RecallReport {
@@ -55,11 +55,24 @@ export interface RecallReport {
    * notice 非空）；unknown 指代含糊无法判定；
    * not_applicable 非记忆类输入。lines 长度永远不是命中证据。
    */
-  match_status: "matched" | "no_match" | "unknown" | "not_applicable" | string;
+  match_status: "matched" | "partial" | "no_match" | "unknown" | "not_applicable" | string;
   /** 被判定明确相关的注入行+摘要条数（非注入总条数） */
   matched_lines: number;
-  /** no_match 时的未找到声明，其余为 null */
+  /** no_match/partial 时的未找到声明，其余为 null */
   notice: string | null;
+  /**
+   * 未解决清单层：未闭环约定/计划/待办/提醒 + 未命中子问题
+   * （kind=unanswered_query）。清单项不是已确认事实；
+   * no_match/partial/unknown 时以 [未解决] 行注入。
+   */
+  unresolved: UnresolvedItem[];
+}
+
+export interface UnresolvedItem {
+  text: string;
+  kind: "commitment" | "plan" | "pending" | "reminder" | "unanswered_query" | string;
+  source: "entry" | "raw" | "query" | string;
+  entry_id?: string;
 }
 
 export interface SourceView {

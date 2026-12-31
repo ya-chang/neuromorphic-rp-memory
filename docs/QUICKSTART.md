@@ -17,7 +17,7 @@ cargo build --release -p xuji-mcp
 `xuji_inspect` / `xuji_export`。配置片段与真实调用脚本见
 [examples/agent-mcp](../examples/agent-mcp/)。
 
-## 路二：HTTP API + TypeScript SDK（App / 服务端）
+## 路二：HTTP API + TypeScript / Python SDK（App / 服务端）
 
 ```bash
 cargo run --release -p xuji-http -- --port 8787 --data-dir ./data
@@ -28,7 +28,9 @@ cargo run --release -p xuji-http -- --port 8787 --data-dir ./data
 浏览器打开 `http://127.0.0.1:8787/` 是内置管理台。
 
 TypeScript SDK 在 `sdk/typescript`（包名 `xuji-memory`，零运行时依赖，
-npm 未发布、仓库内使用）：
+npm 未发布、仓库内使用）；Python SDK 在 `sdk/python`（包名
+`xuji-memory`、导入名 `xuji_memory`，标准库 urllib 零依赖，
+PyPI 未发布，`pip install ./sdk/python`）：
 
 ```ts
 import { XujiClient } from "xuji-memory";

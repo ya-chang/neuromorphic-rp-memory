@@ -1,7 +1,8 @@
 # 絮记 HTTP API
 
 本地服务 `xuji-http` 把六动词暴露为 REST 路由，JSON 进出。
-TypeScript SDK（`sdk/typescript`，包名 `xuji-memory`）封装同一接口。
+TypeScript SDK（`sdk/typescript`，包名 `xuji-memory`）与 Python SDK
+（`sdk/python`，导入名 `xuji_memory`，零依赖）封装同一接口。
 
 ## 启动
 
@@ -27,7 +28,7 @@ cargo run --release -p xuji-http -- --port 8787 --data-dir ./data
 | `GET /` 或 `GET /inspector` | — | 管理台单文件页（HTML，嵌入二进制；数据经下方 API 读取，同令牌鉴权） |
 | `GET /healthz` | — | `{ok, service, version}` |
 | `POST /v1/record` | `{subject, role, text}` | `{subject, extracted, total_entries, raw_messages}` |
-| `POST /v1/recall` | `{subject, query, budget?}` | `{subject, injection, lines[], est_tokens, budget, summaries[], match_status, matched_lines, notice}` |
+| `POST /v1/recall` | `{subject, query, budget?}` | `{subject, injection, lines[], est_tokens, budget, summaries[], match_status, matched_lines, notice, unresolved[]}` |
 | `POST /v1/remember` | `{subject, text, layer?}` | `{subject, entry_id}` |
 | `POST /v1/forget` | `{subject, entry_id}` | `{subject, forgotten}`（事实遗忘 FactOnly：raw 原文保留；原始擦除走 Rust API `forget_with_scope(EraseSource)`） |
 | `GET /v1/inspect?subject=` | 查询参数 | `{subject, entries[], summaries, raw_messages}` |
@@ -51,14 +52,26 @@ cargo run --release -p xuji-http -- --port 8787 --data-dir ./data
   `{id, role, text}`（原文已轮转清理时 text 为空串）。新字段均为
   向后兼容新增，旧客户端忽略即可。
 - `import` 覆盖目标主体现有记忆；落点以 `subject` 参数为准，包内 subject 不决定落点。
+- HTTP `record` 恒为零 Token 规则抽取。LLM 混合抽取只在 Rust 核
+  `record_configured`（用户自选默认关、宿主注入自备模型 provider，
+  Key 不进本服务/不进导出包）；HTTP 不开 LLM 入口，避免把用户
+  Key 暴露给本地服务进程。
 - `recall` 的 `injection`/`summaries` 均经 owner 硬过滤（第三方事实默认
   不注入）；本 API 不返回原始对话历史。
 - `match_status` 是诚实边界：`matched` 注入中有与问题明确同话题的
-  内容；`no_match` 记忆类问题但无明确相关内容——常驻锚点/标题卡是
-  背景层、不构成答案，`injection` 首行带未找到声明、`notice` 同文，
-  宿主/模型应明说没找到而非据背景推断；`unknown` 指代含糊无法判定；
+  内容；`partial` 多子问题部分命中，未命中子问题列入 `unresolved`
+  （kind=`unanswered_query`）且 `notice` 明示；`no_match` 记忆类问题
+  但无明确相关内容——常驻锚点/标题卡是背景层、不构成答案，
+  `injection` 首行带未找到声明、`notice` 同文，宿主/模型应明说
+  没找到而非据背景推断；`unknown` 指代含糊无法判定；
   `not_applicable` 非记忆类输入。`matched_lines` 是明确相关条数，
-  `lines` 总条数永远不是命中证据。Rust 引擎 `MemoryContext` 的
+  `lines` 总条数永远不是命中证据。
+- `unresolved[]` 是未解决清单层：未闭环的约定/承诺/计划/待办/提醒
+  （kind=`commitment`/`plan`/`pending`/`reminder`，由活跃条目与
+  原始对话确定性派生，后续明确完成/取消即移出）+ 本次未命中
+  子问题。清单项不是已确认事实（计划≠已发生）；`no_match`/
+  `partial`/`unknown` 时以 `[未解决] …` 行注入（lines kind=
+  `unresolved`，预算内优先于常驻背景），`matched` 时只在字段呈现。Rust 引擎 `MemoryContext` 的
   `recent_messages` 是未经 owner 过滤的逐字原始历史，宿主勿当安全记忆直拼。
 
 ## 错误

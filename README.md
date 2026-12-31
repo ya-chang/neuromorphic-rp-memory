@@ -42,7 +42,7 @@ cargo build --release -p xuji-mcp
 
 在支持 MCP 的 Agent 里把 `xuji-mcp` 注册为 stdio server（`--data-dir <目录>` 落盘，缺省内存存储），得到六个工具：`xuji_record` / `xuji_recall` / `xuji_remember` / `xuji_forget` / `xuji_inspect` / `xuji_export`，与六动词一一对应。
 
-## HTTP API + TypeScript SDK（App/服务端接入）
+## HTTP API + TypeScript / Python SDK（App/服务端接入）
 
 ```bash
 cargo run --release -p xuji-http -- --port 8787 --data-dir ./data
@@ -54,7 +54,9 @@ cargo run --release -p xuji-http -- --port 8787 --data-dir ./data
 `--token`（或 `XUJI_TOKEN`），否则拒绝启动。路由与字段表见 [docs/API.md](docs/API.md)。
 
 TypeScript SDK 在 `sdk/typescript`（包名 `xuji-memory`，零运行时依赖，
-npm 未发布、仓库内使用）：
+npm 未发布、仓库内使用）；Python SDK 在 `sdk/python`（包名
+`xuji-memory`、导入名 `xuji_memory`，标准库 urllib 零依赖，
+PyPI 未发布，`pip install ./sdk/python`）：
 
 ```ts
 import { XujiClient } from "xuji-memory";
@@ -79,7 +81,7 @@ console.log(r.injection);
 | 动词 | 说明 |
 |---|---|
 | `record(subject, role, text)` | 记录一轮对话，本地规则抽取入库（零 Token，不调 LLM） |
-| `record_llm_assisted(subject, role, text, provider)` | LLM 混合抽取（用户显式开启、自备模型；LLM 只提候选，归属/覆盖/删除由核内确定性裁决，owner 与证据交叉验证） |
+| `record_configured(subject, role, text, config, provider)` | LLM 混合抽取（用户自选、默认关=RuleOnly 永不调用 provider；开启须自备模型/Key 注入 provider，LLM 只提候选，归属/覆盖/删除/生效由核内确定性裁决，owner 与证据交叉验证，失败回退规则） |
 | `recall(subject, query, budget)` | 按预算装配注入文本 + 溯源账（默认 600，钳制 200–2000） |
 | `remember(subject, text, layer)` | 手动钉一条记忆（core/active/ephemeral） |
 | `forget(subject, entry_id)` | 事实遗忘：删条目/派生引用+墓碑防复活，raw 原文保留可溯源（只作用于该主体） |
@@ -119,6 +121,7 @@ crates/xuji-core/   记忆核：引擎 + 六动词 API + JSON 存储
 crates/xuji-mcp/    MCP stdio server
 crates/xuji-http/   HTTP API server + 内置管理台（零新依赖 std 实现）
 sdk/typescript/     TypeScript SDK（xuji-memory，零运行时依赖）
+sdk/python/         Python SDK（xuji_memory，标准库零依赖）
 examples/           三个接入示例：companion-app / agent-mcp / tavern（均可真跑）
 docs/index.html     文档站首页（GitHub Pages）
 docs/QUICKSTART.md  快速开始（MCP / HTTP+SDK / Rust 嵌核三路）

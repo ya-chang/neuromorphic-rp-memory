@@ -157,7 +157,23 @@ pub fn adjudicate(candidates: Vec<CandidateFact>, input: &ExtractionInput) -> (V
         // memory_text 形态与 hint 矛盾亦拒（如文本是关系：妹妹…却报 user）
         let text_owner = crate::owner::infer_owner("", &c.memory_text);
         let text_ok = text_owner.0 == "user" || text_owner == c.owner_hint;
-        if c.validate().is_err() || !evidence_ok || !owner_ok || !text_ok || c.requires_review() {
+        // 时态守卫（真 LLM 实测抓到）：证据是过去/已停止状态
+        //（「以前很喜欢跑步…就不怎么跑了」），候选却报当前
+        // likes——拒绝记忆，宁可少记不把过期喜好写成当前事实。
+        // 规则侧已抽的「曾经喜欢」条目不受影响。
+        let temporal_ok = !(c.predicate.name == "likes"
+            && c.provenance.iter().any(|p| {
+                ["曾经", "以前", "过去", "不怎么", "不再", "就不", "戒了"]
+                    .iter()
+                    .any(|w| p.evidence_text.contains(w))
+            }));
+        if c.validate().is_err()
+            || !evidence_ok
+            || !owner_ok
+            || !text_ok
+            || !temporal_ok
+            || c.requires_review()
+        {
             rejected += 1;
             continue;
         }
@@ -177,8 +193,38 @@ impl<P: LlmProvider> MemoryExtractor for LlmExtractor<P> {
     }
 }
 
+/// 可注入的静态 provider：返回预置输出（或预置失败），供宿主
+/// 测试裁决管道与离线演示。**这是 mock，不是真 LLM**——用它
+/// 跑通只证明管道（解析/裁决/提交/回退）成立，不证明任何
+/// 模型抽取质量；真模型须宿主注入自备 provider 实测。
+#[derive(Debug, Clone)]
+pub struct StaticLlmProvider {
+    output: Result<String, String>,
+}
+
+impl StaticLlmProvider {
+    pub fn new(output: impl Into<String>) -> Self {
+        Self { output: Ok(output.into()) }
+    }
+    pub fn failing(message: impl Into<String>) -> Self {
+        Self { output: Err(message.into()) }
+    }
+}
+
+impl LlmProvider for StaticLlmProvider {
+    fn generate_structured(&self, _prompt: &str) -> Result<String, ExtractionError> {
+        self.output
+            .clone()
+            .map_err(ExtractionError::ProviderUnavailable)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LlmStats {
+    /// 配置未开启（默认 RuleOnly / 未配模型 / 未注入 provider）
+    /// 而跳过 LLM：llm_calls 必为 0，provider 未被调用。
+    #[serde(default)]
+    pub skipped: bool,
     pub llm_calls: usize,
     pub llm_tokens: Option<u64>,
     pub llm_latency_ms: u64,
